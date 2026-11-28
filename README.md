@@ -16,10 +16,10 @@ Fotos werden **nicht hochgeladen**: Die KI rechnet lokal auf dem Gerät (Grafikc
 - Offline nutzbar, als App auf dem Home-Bildschirm (Safari → Teilen → „Zum Home-Bildschirm“)
 
 ## Grenzen
-- Ergebnisgröße: iPhone/iPad max. ca. 16 Megapixel (Grenze von Safari), PC/Mac max. 64 Megapixel
+- Ergebnisgröße: iPhone/iPad max. ca. 12 Megapixel (Speicher von Safari), PC/Mac max. 64 Megapixel
 - Die KI ergänzt **plausible** Details (z. B. Augen, Haut, Haare) – sie stellt verlorene Information nicht exakt wieder her.
   Für Beweis- oder Messbilder ungeeignet.
-- Beim ersten Start werden die KI-Modelle geladen (Foto 34 MB, Gesichter 87 MB) und danach im Browser gespeichert.
+- Beim ersten Start werden die KI-Modelle geladen (Foto 34 MB, Gesichter 73 MB) und danach im Browser gespeichert.
 
 ## Technik
 Statische Seite (GitHub Pages), [ONNX Runtime Web](https://onnxruntime.ai/) mit WebGPU-Backend,

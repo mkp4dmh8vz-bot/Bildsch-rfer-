@@ -2,22 +2,58 @@
 // Alles läuft lokal auf dem Gerät (WebGPU, sonst CPU): Fotos werden nicht hochgeladen.
 import * as ort from './ort/ort.webgpu.min.mjs';
 
-ort.env.wasm.wasmPaths = new URL('./ort/', import.meta.url).href;
-ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1)) : 1;
-ort.env.logLevel = 'error';
+const lsGet = (k, d) => { try { return localStorage.getItem('bs_' + k) ?? d; } catch { return d; } };
+const lsSet = (k, v) => { try { localStorage.setItem('bs_' + k, v); } catch { /* egal */ } };
 
 // ---------- Plattform ----------
 const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const MOBIL = IOS || /Android/i.test(navigator.userAgent);
 const MAUS = matchMedia('(hover: hover) and (pointer: fine)').matches;
-const MAX_PIXEL = IOS ? 16_000_000 : 64_000_000;   // Safari auf iPhone/iPad: Canvas max. ca. 16,7 MP
+
+// ---------- Absturzerkennung ----------
+// iOS beendet Webseiten bei Speichermangel hart (Seite lädt neu). Vor jedem schweren Schritt wird die
+// Phase gespeichert; steht beim Start noch eine Phase da, ist der letzte Lauf abgestürzt -> Sparmodus.
+const PHASEN = { 'sr-laden': 'beim Laden des KI-Modells', sr: 'beim Hochskalieren', anzeige: 'beim Anzeigen des Ergebnisses',
+  'gesicht-laden': 'beim Laden der Gesichts-KI', gesicht: 'bei der Gesichtsrestaurierung' };
+let absturzHinweis = '';
+{
+  const p = lsGet('phase', '');
+  if (p) {
+    lsSet('phase', '');
+    if (p.startsWith('gesicht')) {
+      const n = +lsGet('gesicht_abstuerze', '0') + 1;
+      lsSet('gesicht_abstuerze', String(n));
+      if (n >= 2) { lsSet('gesichter', '0'); absturzHinweis = 'Gesichtsrestaurierung wurde ausgeschaltet.'; }
+      else { lsSet('gesicht_cpu', '1'); absturzHinweis = 'Die Gesichts-KI rechnet jetzt auf der CPU (langsamer, aber sparsamer).'; }
+    } else {
+      const s = Math.min(2, +lsGet('sparstufe', '0') + 1);
+      lsSet('sparstufe', String(s));
+      absturzHinweis = s >= 2 ? 'Sparmodus Stufe 2: kleinste Kacheln, KI auf der CPU, Ergebnis max. 8 Megapixel.'
+        : 'Sparmodus Stufe 1: kleinere Kacheln, Ergebnis max. 8 Megapixel.';
+    }
+    absturzHinweis = `Der letzte Durchlauf ist ${PHASEN[p] || 'unterwegs'} abgestürzt (vermutlich zu wenig Speicher). ` + absturzHinweis;
+  }
+}
+const SPAR = +lsGet('sparstufe', '0');
+
+ort.env.wasm.wasmPaths = new URL('./ort/', import.meta.url).href;
+// iPhone/iPad: nur 1 Thread (kein gemeinsamer 4-GB-Speicher für Worker), sonst mehrere Kerne wenn isoliert
+ort.env.wasm.numThreads = !IOS && self.crossOriginIsolated ? Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1)) : 1;
+ort.env.logLevel = 'error';
+
+const MAX_PIXEL = SPAR ? 8_000_000 : IOS ? 12_000_000 : 64_000_000;   // iOS: Speicher und Canvas-Grenze (16,7 MP)
 const MAX_KANTE = 16_384;
 const MAX_QUELLE = IOS ? 12_000_000 : 24_000_000;  // größere Fotos werden beim Öffnen verkleinert
 
 // ---------- KI-Konstanten ----------
-const KACHEL = 224, RAND = 16, T = KACHEL + 2 * RAND;   // Kachel 224 px + 16 px Überlappung je Seite
+// Kachelgröße T (inkl. 16 px Überlappung je Seite). Größte Zwischenwerte im Modell: 64 Kanäle × (4T)² × 4 Byte
+// -> T=256: 268 MB, T=128: 67 MB. Auf dem iPhone daher kleine Kacheln.
+const T = SPAR >= 1 ? 96 : IOS ? 128 : 256;
+const RAND = 16, KACHEL = T - 2 * RAND;
 const S = 4;                                           // alle Hochskalierungsmodelle rechnen 4×
-const MODELL_CACHE = 'bildschaerfer-modelle-v2';
+const MODELL_CACHE = 'bildschaerfer-modelle-v3';
+// iPhone/Sparmodus: Grafikpuffer nach jedem Lauf freigeben statt zu horten ('disabled' ist in ORT 1.30 fehlerhaft)
+const GPU_EP = IOS || SPAR ? { name: 'webgpu', storageBufferCacheMode: 'lazyRelease' } : 'webgpu';
 const teile = (name, n) => Array.from({ length: n }, (_, i) => `modelle/${name}.onnx.teil${i}`);
 const MODELLE = {
   foto: { teile: teile('foto', 2), bytes: 33_813_527, gross: true, kachel: true,
@@ -27,7 +63,7 @@ const MODELLE = {
   grafik: { teile: ['modelle/grafik.onnx'], bytes: 9_046_507, gross: true, kachel: true,
     info: 'Real-ESRGAN anime 6B · für Zeichnungen, Grafiken, Comics (ohne Gesichtsrestaurierung)' },
   erkennung: { teile: ['modelle/erkennung.onnx'], bytes: 1_737_359, gross: false, kachel: false },
-  gesicht: { teile: teile('gesicht', 5), bytes: 85_530_894, gross: true, kachel: false },
+  gesicht: { teile: teile('gesicht', 5), bytes: 72906951, gross: true, kachel: false },
 };
 // FFHQ-Schablone (5 Punkte: Augen, Nase, Mundwinkel) für 512×512 – wie facexlib/GFPGAN
 const VORLAGE = [[192.98138, 239.94708], [318.90277, 240.1936], [256.63416, 314.01935],
@@ -35,8 +71,7 @@ const VORLAGE = [[192.98138, 239.94708], [318.90277, 240.1936], [256.63416, 314.
 
 // ---------- Hilfen ----------
 const $ = id => document.getElementById(id);
-const lsGet = (k, d) => { try { return localStorage.getItem('bs_' + k) ?? d; } catch { return d; } };
-const lsSet = (k, v) => { try { localStorage.setItem('bs_' + k, v); } catch { /* egal */ } };
+const phase = p => lsSet('phase', p || '');
 const neuCanvas = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
 const freigeben = c => { if (c) { c.width = 0; c.height = 0; } };
 const pause = () => new Promise(r => setTimeout(r, 0));
@@ -204,40 +239,44 @@ function faktorGeaendert() {
 }
 
 // ---------- KI: Modelle laden ----------
-async function modellBytes(key, fortschritt) {
+// Modell laden: Teile direkt in einen vorab angelegten Puffer streamen (keine Zwischenkopien –
+// wichtig fürs iPhone). Beim ersten Mal parallel in den Browser-Cache schreiben.
+async function modellBytes(key, fortschritt, zweiterVersuch = false) {
   const m = MODELLE[key];
   let cache = null;
   try { cache = await caches.open(MODELL_CACHE); } catch { /* privat / nicht verfügbar */ }
-  const stuecke = []; let geladen = 0;
+  const ges = new Uint8Array(m.bytes); let pos = 0;
   for (const url of m.teile) {
-    const treffer = cache && await cache.match(url);
-    if (treffer) {
-      const buf = new Uint8Array(await treffer.arrayBuffer());
-      geladen += buf.length; stuecke.push(buf); fortschritt(geladen, m.bytes);
-      continue;
+    let antwort = cache && await cache.match(url), speichern = null;
+    if (!antwort) {
+      antwort = await fetch(url);
+      if (!antwort.ok) throw new Error(`Modell-Download fehlgeschlagen (${antwort.status}): ${url}`);
+      if (cache) speichern = cache.put(url, antwort.clone()).catch(() => { /* Speicher voll */ });
     }
-    const r = await fetch(url);
-    if (!r.ok) throw new Error(`Modell-Download fehlgeschlagen (${r.status}): ${url}`);
-    const leser = r.body.getReader(), teil = [];
+    const leser = antwort.body.getReader();
     for (;;) {
       const { done, value } = await leser.read();
       if (done) break;
       if (st.abbruch) { leser.cancel(); throw new Abbruch(); }
-      teil.push(value); geladen += value.length; fortschritt(geladen, m.bytes);
+      if (pos + value.length > ges.length) { pos = -1; leser.cancel(); break; }
+      ges.set(value, pos); pos += value.length; fortschritt(pos, m.bytes);
     }
-    const blob = new Blob(teil);
-    if (cache) { try { await cache.put(url, new Response(blob)); } catch { /* Speicher voll */ } }
-    stuecke.push(new Uint8Array(await blob.arrayBuffer()));
+    if (speichern) await speichern;
+    if (pos < 0) break;
   }
-  const ges = new Uint8Array(stuecke.reduce((s, t) => s + t.length, 0));
-  let pos = 0; for (const t of stuecke) { ges.set(t, pos); pos += t.length; }
+  if (pos !== ges.length) {   // beschädigter Cache-Eintrag: löschen und einmal neu laden
+    if (cache) for (const url of m.teile) await cache.delete(url).catch(() => {});
+    if (!zweiterVersuch) return modellBytes(key, fortschritt, true);
+    throw new Error('Modelldatei unvollständig – bitte Internetverbindung prüfen und erneut versuchen.');
+  }
   return ges;
 }
 
 function geraetAnzeigen(gpu) {
   const kerne = ort.env.wasm.numThreads;
-  $('geraet').innerHTML = gpu ? 'KI-Rechner: <b>Grafikchip (WebGPU)</b>'
-    : `KI-Rechner: CPU (${kerne} ${kerne === 1 ? 'Kern' : 'Kerne'}) – deutlich langsamer, WebGPU nicht verfügbar`;
+  const modus = SPAR ? ` · Sparmodus Stufe ${SPAR}` : IOS ? ' · speicherschonend' : '';
+  $('geraet').innerHTML = (gpu ? 'KI-Rechner: <b>Grafikchip (WebGPU)</b>'
+    : `KI-Rechner: CPU (${kerne} ${kerne === 1 ? 'Kern' : 'Kerne'}) – deutlich langsamer${SPAR >= 2 ? '' : ', WebGPU nicht verfügbar'}`) + modus;
 }
 
 async function sitzung(key, fortschritt = () => {}, nurCpu = key === 'erkennung') {
@@ -250,18 +289,20 @@ async function sitzung(key, fortschritt = () => {}, nurCpu = key === 'erkennung'
       delete sitzungen[k];
     }
   }
-  const bytes = await modellBytes(key, fortschritt);
+  let bytes = await modellBytes(key, fortschritt);
   await pause();
   const opt = { graphOptimizationLevel: 'all', extra: { session: { disable_quant_qdq: '1' } } };
   if (MODELLE[key].kachel) opt.freeDimensionOverrides = { h: T, w: T };
+  if (SPAR >= 2 || (key === 'gesicht' && lsGet('gesicht_cpu', '0') === '1')) nurCpu = true;
   let s = null, gpu = false;
   if (!nurCpu && st.gpu !== false && navigator.gpu) {
-    try {
-      s = await ort.InferenceSession.create(bytes.slice(), { ...opt, executionProviders: ['webgpu'] });
+    try {   // ORT kopiert die Bytes selbst – keine eigene Kopie nötig
+      s = await ort.InferenceSession.create(bytes, { ...opt, executionProviders: [GPU_EP] });
       gpu = true;
     } catch (e) { console.warn('WebGPU nicht nutzbar, nehme CPU:', e); }
   }
   if (!s) s = await ort.InferenceSession.create(bytes, { ...opt, executionProviders: ['wasm'] });
+  bytes = null;
   if (MODELLE[key].kachel) { st.gpu = gpu; geraetAnzeigen(gpu); }
   return (sitzungen[key] = { s, geraet: gpu ? 'Grafikchip' : 'CPU' });
 }
@@ -445,8 +486,9 @@ async function kiStarten() {
     eingaben.push([Math.max(1, Math.round(w * t)), Math.max(1, Math.round(h * t))]);
   }
   const kacheln = eingaben.reduce((s, [a, b]) => s + Math.ceil(a / KACHEL) * Math.ceil(b / KACHEL), 0);
-  const grenze = st.gpu === false ? 60 : 400;
-  if (kacheln > grenze && !confirm(`Das sind ${kacheln} Rechenschritte und kann mehrere Minuten dauern.\nTipp: kleinere Vergrößerung oder Modell „Schnell“.\n\nTrotzdem starten?`)) return;
+  const aufwand = kacheln * (T / 256) ** 2;   // in „großen Kacheln“ gerechnet, unabhängig von der Kachelgröße
+  const grenze = st.gpu === false || SPAR >= 2 ? 60 : 400;
+  if (aufwand > grenze && !confirm(`Das sind ${kacheln} Rechenschritte und kann mehrere Minuten dauern.\nTipp: kleinere Vergrößerung oder Modell „Schnell“.\n\nTrotzdem starten?`)) return;
   const mitGesichtern = $('cb-gesichter').checked && st.modell !== 'grafik';
 
   st.laeuft = true; st.abbruch = false; bedienbar();
@@ -454,10 +496,15 @@ async function kiStarten() {
   const balken = $('fortschritt');
   const laden = name => (a, b) => { balken.max = b; balken.value = a; status(`Lade ${name} (einmalig): ${mp(a)} von ${mp(b)} MB …`); };
   await wachHalten(true);
+  // Speicher vor den schweren Schritten freigeben (altes Ergebnis, Zwischenpuffer)
+  freigeben(st.ki); st.ki = null; st.gesichter = null;
+  st.basis = st.blur = st.ausgabe = null; exportVerwerfen();
   const t0 = performance.now();
   try {
     // 1) Hochskalieren
+    phase('sr-laden');
     const sitz = await sitzung(st.modell, laden('KI-Modell'));
+    phase('sr');
     balken.max = kacheln; balken.value = 0;
     let fertig = 0; const tk = performance.now();
     let bild = st.quelle;
@@ -471,16 +518,17 @@ async function kiStarten() {
       });
       if (vorher !== st.quelle) freigeben(vorher);
     }
-    freigeben(st.ki);
     st.ki = bild; st.kiFaktor = zielF; st.gesichter = null;
 
     // 2) Gesichter restaurieren
     let anzahl = 0;
     if (mitGesichtern) {
+      phase('gesicht-laden');
       status('Suche Gesichter …');
       const gefunden = await gesichterFinden(st.quelle, await sitzung('erkennung'));
       if (gefunden.length) {
         let gfp = await sitzung('gesicht', laden('Gesichts-KI'));
+        phase('gesicht');
         balken.max = gefunden.length; balken.value = 0;
         const liste = [];
         for (let i = 0; i < gefunden.length; i++) {
@@ -501,6 +549,9 @@ async function kiStarten() {
         st.gesichter = liste; anzahl = liste.length;
       }
     }
+    // iPhone/iPad: KI-Speicher (Grafikchip) sofort freigeben, bevor das große Ergebnisbild aufgebaut wird
+    if (IOS || SPAR) await sitzungenFreigeben();
+    phase('anzeige');
     basisNeu();
     const sek = ((performance.now() - t0) / 1000).toFixed(1);
     const gText = mitGesichtern ? (anzahl ? ` · ${anzahl} ${anzahl === 1 ? 'Gesicht' : 'Gesichter'} restauriert` : ' · keine Gesichter gefunden') : '';
@@ -508,10 +559,19 @@ async function kiStarten() {
   } catch (e) {
     if (e instanceof Abbruch) status('Abgebrochen.');
     else { console.error(e); status('Fehler: ' + (e.message || e) + ' – Tipp: kleinere Vergrößerung oder Modell „Schnell“.', true); }
+    if (IOS || SPAR) await sitzungenFreigeben();
   } finally {
+    phase('');
     st.laeuft = false; st.abbruch = false;
     $('lauf').classList.remove('an');
     bedienbar(); wachHalten(false);
+  }
+}
+
+async function sitzungenFreigeben() {
+  for (const k of Object.keys(sitzungen)) {
+    try { await sitzungen[k].s.release(); } catch { /* egal */ }
+    delete sitzungen[k];
   }
 }
 
@@ -812,18 +872,29 @@ bedienbar();
 (async () => {
   let gpu = false;
   try { gpu = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch { /* nein */ }
-  if (!gpu) st.gpu = false;
-  geraetAnzeigen(gpu);
+  if (!gpu || SPAR >= 2) st.gpu = false;
+  geraetAnzeigen(gpu && SPAR < 2);
 })();
+if (absturzHinweis) status(absturzHinweis, true);
+if (SPAR || lsGet('gesicht_cpu', '0') === '1' || lsGet('gesicht_abstuerze', '0') !== '0') $('b-spar').hidden = false;
+$('b-spar').onclick = () => {
+  for (const k of ['sparstufe', 'gesicht_cpu', 'gesicht_abstuerze']) lsSet(k, '0');
+  lsSet('gesichter', '1');
+  location.reload();
+};
+try {   // Modelle älterer App-Versionen aus dem Speicher löschen
+  caches.keys().then(ks => ks.filter(k => k.startsWith('bildschaerfer-modelle-') && k !== MODELL_CACHE)
+    .forEach(k => caches.delete(k))).catch(() => {});
+} catch { /* egal */ }
 try { navigator.storage?.persist?.(); } catch { /* egal */ }
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js').catch(() => { /* egal */ });
-  // Erstbesuch: sobald der Service-Worker die Seite übernimmt, einmal neu laden –
-  // dann ist die Seite „cross-origin isolated“ und die CPU-Rechnung nutzt mehrere Kerne.
+  // PC/Mac, Erstbesuch: sobald der Service-Worker die Seite übernimmt, einmal neu laden –
+  // dann ist die Seite „cross-origin isolated“ und die CPU-Rechnung nutzt mehrere Kerne (iPhone: nicht nötig).
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     let schon = false;
     try { schon = sessionStorage.getItem('bs_neu') === '1'; sessionStorage.setItem('bs_neu', '1'); } catch { schon = true; }
-    if (!self.crossOriginIsolated && !st.geladen && !schon) location.reload();
+    if (!IOS && !self.crossOriginIsolated && !st.geladen && !schon) location.reload();
   });
 }
 window.addEventListener('unhandledrejection', e => status('Fehler: ' + (e.reason?.message || e.reason), true));

@@ -14,7 +14,9 @@ Die KI-Modelle und die Laufzeitbibliothek stammen aus diesen Projekten
 ## Änderungen an den Modellen
 Die Original-Gewichte (PyTorch) wurden ins ONNX-Format umgewandelt, damit sie im Browser laufen:
 - Real-ESRGAN: Gewichte als float16 gespeichert (Rechnung in float32), ausgegebene Bilder praktisch identisch (Abweichung ≤ 1/255).
-- GFPGAN: Gewichte als int8 pro Ausgangskanal gespeichert (Rechnung in float32), Abweichung ca. 53 dB PSNR;
+- GFPGAN: Gewichte als int8 pro Ausgangskanal gespeichert (Rechnung in float32); die große lineare Schicht
+  `final_linear` (8192×4096) als 4-Bit-Blockquantisierung (`MatMulNBits`, Blockgröße 32) – spart auf dem iPhone viel Speicher.
+  Abweichung zum Original ca. 45–50 dB PSNR;
   feste statt zufälliger Rauschmuster (`randomize_noise=False`); Ein-/Ausgabe auf den Wertebereich 0…1 umgerechnet.
 - RetinaFace: Farbumrechnung (RGB → BGR, Mittelwertabzug) in den Graph übernommen.
 - Große Dateien sind in Teile (≤ 18 MB) zerlegt; die App setzt sie beim Laden wieder zusammen.

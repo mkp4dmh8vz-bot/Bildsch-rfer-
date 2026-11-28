@@ -160,7 +160,7 @@
       </div>
       <div class="zeile">
         <label class="check"><input type="checkbox" id="cb-gesichter" checked>
-          <span>Gesichter restaurieren <span class="klein">(GFPGAN – stark bei alten und unscharfen Porträts, 87 MB einmalig)</span></span></label>
+          <span>Gesichter restaurieren <span class="klein">(GFPGAN – stark bei alten und unscharfen Porträts, 73 MB einmalig)</span></span></label>
         <div id="gesicht-optionen" class="zeile">
           <label for="sl-gesicht"><span>Gesichter-Stärke <span class="klein">(weniger = originalgetreuer)</span></span><span id="w-gesicht">100 %</span></label>
           <input type="range" id="sl-gesicht" min="0" max="100" value="100">
@@ -180,6 +180,7 @@
         <div class="reihe" style="margin-top:8px"><button class="btn" id="b-abbruch">Abbrechen</button></div>
       </div>
       <p id="status"></p>
+      <button class="btn" id="b-spar" hidden>Sparmodus zurücksetzen</button>
     </section>
 
     <section>
@@ -222,7 +223,7 @@
         <button class="btn" id="b-download">Herunterladen</button>
       </div>
     </section>
-    <footer>Bildschärfer Web v2.0 · KI: Real-ESRGAN, GFPGAN · <a href="https://github.com/mkp4dmh8vz-bot/Bildsch-rfer-/blob/main/LIZENZEN.md" target="_blank" rel="noopener">Lizenzen</a></footer>
+    <footer>Bildschärfer Web v2.1 · KI: Real-ESRGAN, GFPGAN · <a href="https://github.com/mkp4dmh8vz-bot/Bildsch-rfer-/blob/main/LIZENZEN.md" target="_blank" rel="noopener">Lizenzen</a></footer>
   </div>
 </main>
 <script type="module" src="app.js"></script>
