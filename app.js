@@ -16,6 +16,14 @@ const MAUS = matchMedia('(hover: hover) and (pointer: fine)').matches;
 const PHASEN = { 'sr-laden': 'beim Laden des KI-Modells', sr: 'beim Hochskalieren', anzeige: 'beim Anzeigen des Ergebnisses',
   'gesicht-laden': 'beim Laden der Gesichts-KI', gesicht: 'bei der Gesichtsrestaurierung' };
 let absturzHinweis = '';
+// Neue App-Version: Notbremsen der alten Version zurücksetzen (die Ursache kann behoben sein)
+const APP_VERSION = '2.2';
+if (lsGet('version', '') !== APP_VERSION) {
+  lsSet('version', APP_VERSION);
+  if (lsGet('gesicht_abstuerze', '0') !== '0') lsSet('gesichter', '1');
+  for (const k of ['sparstufe', 'gesicht_cpu', 'gesicht_abstuerze']) lsSet(k, '0');
+  lsSet('phase', '');
+}
 {
   const p = lsGet('phase', '');
   if (p) {
@@ -291,17 +299,21 @@ async function sitzung(key, fortschritt = () => {}, nurCpu = key === 'erkennung'
   }
   let bytes = await modellBytes(key, fortschritt);
   await pause();
-  const opt = { graphOptimizationLevel: 'all', extra: { session: { disable_quant_qdq: '1' } } };
-  if (MODELLE[key].kachel) opt.freeDimensionOverrides = { h: T, w: T };
+  // int8-Gewichte der Gesichts-KI: auf dem PC beim Laden auf float32 entpacken (schneller); auf dem
+  // Grafikchip von iPhone/iPad int8 lassen und erst beim Rechnen entpacken (Laden 100 statt 343 MB).
+  const entpacken = { graphOptimizationLevel: 'all', extra: { session: { disable_quant_qdq: '1' } } };
+  const sparsam = { graphOptimizationLevel: 'all' };
+  const optGpu = key === 'gesicht' && (IOS || SPAR) ? sparsam : entpacken;
+  const fix = MODELLE[key].kachel ? { freeDimensionOverrides: { h: T, w: T } } : {};
   if (SPAR >= 2 && MODELLE[key].kachel) nurCpu = true;   // Sparstufe 2: Hochskalieren auf der CPU
   let s = null, gpu = false;
   if (!nurCpu && st.gpu !== false && navigator.gpu) {
     try {   // ORT kopiert die Bytes selbst – keine eigene Kopie nötig
-      s = await ort.InferenceSession.create(bytes, { ...opt, executionProviders: [GPU_EP] });
+      s = await ort.InferenceSession.create(bytes, { ...optGpu, ...fix, executionProviders: [GPU_EP] });
       gpu = true;
     } catch (e) { console.warn('WebGPU nicht nutzbar, nehme CPU:', e); }
   }
-  if (!s) s = await ort.InferenceSession.create(bytes, { ...opt, executionProviders: ['wasm'] });
+  if (!s) s = await ort.InferenceSession.create(bytes, { ...entpacken, ...fix, executionProviders: ['wasm'] });
   bytes = null;
   if (MODELLE[key].kachel) { st.gpu = gpu; geraetAnzeigen(gpu); }
   return (sitzungen[key] = { s, geraet: gpu ? 'Grafikchip' : 'CPU' });
@@ -496,31 +508,14 @@ async function kiStarten() {
   const balken = $('fortschritt');
   const laden = name => (a, b) => { balken.max = b; balken.value = a; status(`Lade ${name} (einmalig): ${mp(a)} von ${mp(b)} MB …`); };
   await wachHalten(true);
-  // Speicher vor den schweren Schritten freigeben (altes Ergebnis, Zwischenpuffer)
+  // Speicher vor den schweren Schritten freigeben: altes Ergebnis, Zwischenpuffer und die große
+  // Ergebnisanzeige (zeigt währenddessen das Original)
   freigeben(st.ki); st.ki = null; st.gesichter = null;
   st.basis = st.blur = st.ausgabe = null; exportVerwerfen();
+  { const altW = cvN.width; cvN.width = w; cvN.height = h; ctx2d(cvN).drawImage(st.quelle, 0, 0); ansichtGroesse(altW, false); }
   const t0 = performance.now();
   try {
-    // 1) Hochskalieren
-    phase('sr-laden');
-    const sitz = await sitzung(st.modell, laden('KI-Modell'));
-    phase('sr');
-    balken.max = kacheln; balken.value = 0;
-    let fertig = 0; const tk = performance.now();
-    let bild = st.quelle;
-    for (let i = 0; i < n; i++) {
-      const [zw, zh] = i === n - 1 ? [w * zielF, h * zielF] : eingaben[i + 1];
-      const vorher = bild;
-      bild = await durchgang(bild, zw, zh, sitz, () => {
-        fertig++; balken.value = fertig;
-        const rest = (performance.now() - tk) / fertig * (kacheln - fertig) / 1000;
-        status(`${n > 1 ? `Durchgang ${i + 1}/${n} · ` : ''}Hochskalieren ${Math.round(fertig / kacheln * 100)} % · noch ca. ${Math.ceil(rest)} s – Bildschirm anlassen`);
-      });
-      if (vorher !== st.quelle) freigeben(vorher);
-    }
-    st.ki = bild; st.kiFaktor = zielF; st.gesichter = null;
-
-    // 2) Gesichter restaurieren
+    // 1) Gesichter zuerst – dann ist noch am wenigsten Speicher belegt (sie hängen nur vom Original ab)
     let anzahl = 0;
     if (mitGesichtern) {
       phase('gesicht-laden');
@@ -548,7 +543,28 @@ async function kiStarten() {
         }
         st.gesichter = liste; anzahl = liste.length;
       }
+      if (IOS || SPAR) await sitzungenFreigeben();   // Gesichts-KI aus dem Speicher, bevor hochskaliert wird
     }
+
+    // 2) Hochskalieren
+    phase('sr-laden');
+    const sitz = await sitzung(st.modell, laden('KI-Modell'));
+    phase('sr');
+    balken.max = kacheln; balken.value = 0;
+    let fertig = 0; const tk = performance.now();
+    let bild = st.quelle;
+    for (let i = 0; i < n; i++) {
+      const [zw, zh] = i === n - 1 ? [w * zielF, h * zielF] : eingaben[i + 1];
+      const vorher = bild;
+      bild = await durchgang(bild, zw, zh, sitz, () => {
+        fertig++; balken.value = fertig;
+        const rest = (performance.now() - tk) / fertig * (kacheln - fertig) / 1000;
+        status(`${n > 1 ? `Durchgang ${i + 1}/${n} · ` : ''}Hochskalieren ${Math.round(fertig / kacheln * 100)} % · noch ca. ${Math.ceil(rest)} s – Bildschirm anlassen`);
+      });
+      if (vorher !== st.quelle) freigeben(vorher);
+    }
+    st.ki = bild; st.kiFaktor = zielF;
+
     // iPhone/iPad: KI-Speicher (Grafikchip) sofort freigeben, bevor das große Ergebnisbild aufgebaut wird
     if (IOS || SPAR) await sitzungenFreigeben();
     phase('anzeige');
