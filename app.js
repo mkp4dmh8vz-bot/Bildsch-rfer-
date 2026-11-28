@@ -109,16 +109,28 @@ window.addEventListener('paste', e => {
   if (f && !st.laeuft) { e.preventDefault(); bildLaden(f); }
 });
 
-function entsaettigtPruefen(c) {   // Schwarzweiß- oder Sepiafoto? (geringe Farbsättigung)
+// Schwarzweiß-, Sepia- oder stark verblasstes Foto? Dort hängt die Farbe nur von der Helligkeit ab:
+// mittlere Farbstreuung innerhalb von 16 Helligkeitsstufen (Farbfotos ≥ 10, S/W/Sepia ≤ 4, gemessen)
+function entsaettigtPruefen(c) {
   const p = neuCanvas(128, 128), x = ctx2d(p);
+  x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high';
   x.drawImage(c, 0, 0, 128, 128);
-  const d = x.getImageData(0, 0, 128, 128).data; let summe = 0;
-  for (let i = 0; i < d.length; i += 4) {
-    const cb = -0.1687 * d[i] - 0.3313 * d[i + 1] + 0.5 * d[i + 2], cr = 0.5 * d[i] - 0.4187 * d[i + 1] - 0.0813 * d[i + 2];
-    summe += Math.hypot(cb, cr);
-  }
+  const d = x.getImageData(0, 0, 128, 128).data;
   freigeben(p);
-  return summe / (128 * 128) < 12;
+  const n = new Float64Array(16), s1 = new Float64Array(32), s2 = new Float64Array(32);
+  for (let i = 0; i < d.length; i += 4) {
+    const R = d[i], G = d[i + 1], B = d[i + 2];
+    const k = Math.min(15, (0.299 * R + 0.587 * G + 0.114 * B) / 16 | 0);
+    const cb = -0.1687 * R - 0.3313 * G + 0.5 * B, cr = 0.5 * R - 0.4187 * G - 0.0813 * B;
+    n[k]++; s1[k] += cb; s2[k] += cb * cb; s1[16 + k] += cr; s2[16 + k] += cr * cr;
+  }
+  let summe = 0, gesamt = 0;
+  for (let k = 0; k < 16; k++) {
+    if (n[k] < 8) continue;
+    const sd = j => Math.sqrt(Math.max(0, s2[j] / n[k] - (s1[j] / n[k]) ** 2));
+    summe += (sd(k) + sd(16 + k)) * n[k]; gesamt += n[k];
+  }
+  return gesamt > 0 && summe / gesamt < 6;
 }
 
 async function bildLaden(datei) {

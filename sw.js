@@ -3,7 +3,7 @@
 // - setzt COOP/COEP-Header, damit die Seite „cross-origin isolated“ ist
 //   -> die CPU-Rechnung darf mehrere Kerne nutzen (GitHub Pages kann diese Header nicht selbst setzen)
 // KI-Modelle (modelle/) speichert app.js selbst im Cache.
-const VERSION = 'v2.0.0';
+const VERSION = 'v2.0.1';
 const SHELL = 'bildschaerfer-shell-' + VERSION;
 const LAUFZEIT = 'bildschaerfer-ort-1.30.0';
 const DATEIEN = ['./', 'index.html', 'app.js', 'ort/ort.webgpu.min.mjs', 'manifest.webmanifest',
