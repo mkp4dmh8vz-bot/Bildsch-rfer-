@@ -1,1 +1,26 @@
-# Bildsch-rfer-
+# Bildschärfer
+
+**KI-Bildverbesserung direkt im Browser – für iPhone, iPad, Mac und PC.**
+Fotos werden **nicht hochgeladen**: Die KI rechnet lokal auf dem Gerät (Grafikchip über WebGPU, sonst CPU).
+
+👉 **App starten:** https://mkp4dmh8vz-bot.github.io/Bildsch-rfer-/
+
+## Funktionen
+- **Superresolution** mit Real-ESRGAN: 1×, 2×, 4×, 8×, 16× (ab 8× optional mit zweitem KI-Durchgang)
+- **Gesichtsrestaurierung** mit GFPGAN v1.4 inkl. automatischer Gesichtserkennung – ideal für alte, unscharfe Porträts;
+  bei Schwarzweiß- und Sepiafotos bleibt der Farbton erhalten
+- Modelle: Foto (beste Qualität), Schnell, Grafik
+- Feinschliff: Helligkeit, Kontrast, Farbsättigung, Nachschärfen, Drehen, Spiegeln
+- Vorher/Nachher-Vergleich mit Zoom (Pinch, Mausrad)
+- Sichern direkt in die Fotos-App (iPhone) oder als Download (PC/Mac), PNG oder JPEG
+- Offline nutzbar, als App auf dem Home-Bildschirm (Safari → Teilen → „Zum Home-Bildschirm“)
+
+## Grenzen
+- Ergebnisgröße: iPhone/iPad max. ca. 16 Megapixel (Grenze von Safari), PC/Mac max. 64 Megapixel
+- Die KI ergänzt **plausible** Details (z. B. Augen, Haut, Haare) – sie stellt verlorene Information nicht exakt wieder her.
+  Für Beweis- oder Messbilder ungeeignet.
+- Beim ersten Start werden die KI-Modelle geladen (Foto 34 MB, Gesichter 87 MB) und danach im Browser gespeichert.
+
+## Technik
+Statische Seite (GitHub Pages), [ONNX Runtime Web](https://onnxruntime.ai/) mit WebGPU-Backend,
+Modelle im ONNX-Format. Details und Lizenzen: [LIZENZEN.md](LIZENZEN.md).

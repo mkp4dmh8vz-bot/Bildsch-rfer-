@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bildschärfer</title>
+<meta name="description" content="KI-Superresolution und Gesichtsrestaurierung direkt im Browser – Fotos werden nicht hochgeladen.">
+<meta name="theme-color" content="#16233f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Bildschärfer">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="favicon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<style>
+  :root {
+    --bg: #f2f2f7; --panel: #ffffff; --text: #1c1c1e; --muted: #6e6e73; --line: #d1d1d6;
+    --accent: #0a66d8; --accent-text: #ffffff; --seg: #e5e5ea; --seg-on: #ffffff;
+    --viewer: #26262a; --warn: #b25000; --ok: #1f7a3a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #000000; --panel: #1c1c1e; --text: #f2f2f7; --muted: #98989f; --line: #38383a;
+      --accent: #3b8cff; --accent-text: #ffffff; --seg: #2c2c2e; --seg-on: #48484a;
+      --viewer: #111113; --warn: #ff9f43; --ok: #4cd07d;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #000000; --panel: #1c1c1e; --text: #f2f2f7; --muted: #98989f; --line: #38383a;
+    --accent: #3b8cff; --accent-text: #ffffff; --seg: #2c2c2e; --seg-on: #48484a;
+    --viewer: #111113; --warn: #ff9f43; --ok: #4cd07d;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 15px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; gap: 10px;
+    padding: calc(env(safe-area-inset-top) + 8px) 16px 8px;
+    background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 17px; margin: 0; flex: 1; font-weight: 650; }
+  .btn {
+    appearance: none; border: 0; border-radius: 10px; padding: 9px 14px; font: inherit; font-weight: 600;
+    background: var(--seg); color: var(--text); cursor: pointer; min-height: 40px;
+  }
+  .btn.primaer { background: var(--accent); color: var(--accent-text); }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .btn.gross { width: 100%; min-height: 48px; font-size: 16px; }
+
+  main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #viewer {
+    position: relative; flex: 0 0 52svh; overflow: hidden; background: var(--viewer);
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #viewer.ziel { outline: 3px dashed var(--accent); outline-offset: -6px; }
+  #viewer canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
+  #clip { position: absolute; inset: 0; overflow: hidden; }
+  #linie { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #fff; pointer-events: none; }
+  #linie::after {
+    content: "‹ ›"; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: 30px; height: 30px; border-radius: 50%; background: #fff; color: #333;
+    font: 700 14px/30px -apple-system, sans-serif; text-align: center; box-shadow: 0 1px 4px rgba(0,0,0,.4);
+  }
+  .tag {
+    position: absolute; top: 8px; padding: 3px 8px; border-radius: 6px; background: rgba(0,0,0,.55);
+    color: #fff; font-size: 12px; font-weight: 700; pointer-events: none;
+  }
+  #tag-vorher { left: 8px; } #tag-nachher { right: 8px; }
+  #zoominfo { top: auto; bottom: 8px; left: 8px; }
+  #leer {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    color: #aaa; text-align: center; padding: 16px; gap: 14px;
+  }
+  #leer p { margin: 0; max-width: 320px; }
+
+  #panel { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 16px calc(env(safe-area-inset-bottom) + 16px); }
+  section { background: var(--panel); border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+  section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 10px; font-weight: 650; }
+  .zeile { margin: 10px 0; }
+  .zeile > label, .label { display: flex; justify-content: space-between; gap: 8px; font-size: 14px; margin-bottom: 4px; }
+  .klein { font-size: 12px; color: var(--muted); margin: 4px 0 0; }
+  .seg { display: flex; background: var(--seg); border-radius: 9px; padding: 2px; gap: 2px; }
+  .seg button {
+    flex: 1; appearance: none; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 14px;
+    padding: 7px 4px; border-radius: 7px; cursor: pointer; min-height: 34px;
+  }
+  .seg button.an { background: var(--seg-on); font-weight: 650; box-shadow: 0 1px 2px rgba(0,0,0,.15); }
+  .seg button:disabled { opacity: .35; cursor: default; }
+  input[type=range] { width: 100%; accent-color: var(--accent); height: 28px; }
+  .check, .zeile > label.check { display: flex; justify-content: flex-start; gap: 10px; align-items: flex-start; font-size: 14px; }
+  .check input { width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--accent); flex: none; }
+  .reihe { display: flex; gap: 8px; }
+  .reihe .btn { flex: 1; }
+  progress { width: 100%; height: 8px; accent-color: var(--accent); }
+  #status { font-size: 13px; color: var(--muted); min-height: 18px; margin: 8px 0 0; }
+  #status.warn { color: var(--warn); }
+  #geraet { font-size: 12px; color: var(--muted); margin: 0 0 8px; }
+  #geraet b { color: var(--ok); font-weight: 650; }
+  #lauf { display: none; margin-top: 10px; }
+  #lauf.an { display: block; }
+  #teilen { display: none; margin-top: 10px; }
+  #teilen.an { display: flex; }
+  #gesicht-optionen { padding-left: 30px; }
+  footer { font-size: 12px; color: var(--muted); text-align: center; padding: 4px 0 8px; }
+  footer a { color: inherit; }
+
+  @media (min-width: 900px) {
+    main { flex-direction: row; }
+    #viewer { flex: 1 1 auto; }
+    #panel { flex: 0 0 380px; border-left: 1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Bildschärfer</h1>
+  <button class="btn primaer" id="b-oeffnen">Foto wählen</button>
+  <input type="file" id="datei" accept="image/*" hidden>
+</header>
+<main>
+  <div id="viewer">
+    <canvas id="cv-vorher"></canvas>
+    <div id="clip"><canvas id="cv-nachher"></canvas></div>
+    <div id="linie" hidden></div>
+    <span class="tag" id="tag-vorher" hidden>Vorher</span>
+    <span class="tag" id="tag-nachher" hidden>Nachher</span>
+    <span class="tag" id="zoominfo" hidden>100 %</span>
+    <div id="leer">
+      <p>Wähle ein Foto<span id="leer-pc" hidden>, zieh es hierher oder füge es mit Strg/⌘ + V ein</span>.
+         Es wird <b>nicht hochgeladen</b> – die KI rechnet direkt auf diesem Gerät.</p>
+      <button class="btn primaer" id="b-oeffnen2">Foto wählen</button>
+    </div>
+  </div>
+  <div id="panel">
+    <section>
+      <h2>1 · KI-Verbesserung</h2>
+      <p id="geraet">KI-Rechner: wird beim ersten Start ermittelt</p>
+      <div class="zeile">
+        <div class="label"><span>Bildart / Modell</span></div>
+        <div class="seg" id="seg-modell">
+          <button data-v="foto">Foto</button>
+          <button data-v="schnell">Schnell</button>
+          <button data-v="grafik">Grafik</button>
+        </div>
+        <p class="klein" id="modell-info"></p>
+      </div>
+      <div class="zeile">
+        <div class="label"><span>Vergrößerung</span><span id="groesse" class="klein"></span></div>
+        <div class="seg" id="seg-faktor">
+          <button data-v="1">1×</button><button data-v="2">2×</button><button data-v="4">4×</button>
+          <button data-v="8">8×</button><button data-v="16">16×</button>
+        </div>
+      </div>
+      <div class="zeile">
+        <label class="check"><input type="checkbox" id="cb-gesichter" checked>
+          <span>Gesichter restaurieren <span class="klein">(GFPGAN – stark bei alten und unscharfen Porträts, 87 MB einmalig)</span></span></label>
+        <div id="gesicht-optionen" class="zeile">
+          <label for="sl-gesicht"><span>Gesichter-Stärke <span class="klein">(weniger = originalgetreuer)</span></span><span id="w-gesicht">100 %</span></label>
+          <input type="range" id="sl-gesicht" min="0" max="100" value="100">
+        </div>
+      </div>
+      <div class="zeile">
+        <label class="check"><input type="checkbox" id="cb-mehrfach" checked>
+          <span>Ab 8×: zweiter KI-Durchgang <span class="klein">(schärfer, wirkt aber künstlicher)</span></span></label>
+      </div>
+      <div class="zeile">
+        <label for="sl-anteil"><span>KI-Anteil <span class="klein">(weniger = natürlicher)</span></span><span id="w-anteil">100 %</span></label>
+        <input type="range" id="sl-anteil" min="0" max="100" value="100">
+      </div>
+      <button class="btn primaer gross" id="b-ki" disabled>▶ Bild verbessern</button>
+      <div id="lauf">
+        <progress id="fortschritt" max="1" value="0"></progress>
+        <div class="reihe" style="margin-top:8px"><button class="btn" id="b-abbruch">Abbrechen</button></div>
+      </div>
+      <p id="status"></p>
+    </section>
+
+    <section>
+      <h2>2 · Feinschliff</h2>
+      <div class="zeile"><label for="sl-hell"><span>Helligkeit</span><span id="w-hell">0</span></label>
+        <input type="range" id="sl-hell" min="-100" max="100" value="0"></div>
+      <div class="zeile"><label for="sl-kontrast"><span>Kontrast</span><span id="w-kontrast">0</span></label>
+        <input type="range" id="sl-kontrast" min="-100" max="100" value="0"></div>
+      <div class="zeile"><label for="sl-saett"><span>Farbsättigung</span><span id="w-saett">0</span></label>
+        <input type="range" id="sl-saett" min="-100" max="100" value="0"></div>
+      <div class="zeile"><label for="sl-schaerfe"><span>Nachschärfen</span><span id="w-schaerfe">0</span></label>
+        <input type="range" id="sl-schaerfe" min="0" max="100" value="0"></div>
+      <div class="reihe">
+        <button class="btn" id="b-links" aria-label="90° nach links drehen" title="90° nach links drehen">⟲</button>
+        <button class="btn" id="b-rechts" aria-label="90° nach rechts drehen" title="90° nach rechts drehen">⟳</button>
+        <button class="btn" id="b-spiegeln" aria-label="Horizontal spiegeln" title="Horizontal spiegeln">⇆</button>
+        <button class="btn" id="b-reset">Zurücksetzen</button>
+      </div>
+    </section>
+
+    <section>
+      <h2>3 · Ansicht &amp; Sichern</h2>
+      <label class="check zeile"><input type="checkbox" id="cb-vergleich" checked><span>Vorher / Nachher vergleichen</span></label>
+      <div class="reihe zeile">
+        <button class="btn" id="b-fit">Einpassen</button>
+        <button class="btn" id="b-100">100 %</button>
+      </div>
+      <p class="klein" id="hilfe-touch">Zwei Finger: zoomen · ein Finger: verschieben · weißen Griff ziehen: vergleichen · Doppeltippen: 100 %</p>
+      <p class="klein" id="hilfe-maus" hidden>Mausrad: zoomen · Ziehen: verschieben · weißen Griff ziehen: vergleichen · Doppelklick: 100 %</p>
+      <div class="zeile">
+        <div class="label"><span>Format</span></div>
+        <div class="seg" id="seg-format">
+          <button data-v="image/png">PNG (verlustfrei)</button>
+          <button data-v="image/jpeg">JPEG (klein)</button>
+        </div>
+      </div>
+      <button class="btn primaer gross" id="b-sichern" disabled>Sichern …</button>
+      <div class="reihe" id="teilen">
+        <button class="btn primaer" id="b-teilen">In Fotos sichern / Teilen</button>
+        <button class="btn" id="b-download">Herunterladen</button>
+      </div>
+    </section>
+    <footer>Bildschärfer Web v2.0 · KI: Real-ESRGAN, GFPGAN · <a href="LIZENZEN.md">Lizenzen</a></footer>
+  </div>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

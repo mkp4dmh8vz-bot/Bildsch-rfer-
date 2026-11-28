@@ -1,0 +1,818 @@
+// Bildschärfer Web v2 – KI-Superresolution (Real-ESRGAN) + Gesichtsrestaurierung (GFPGAN) im Browser.
+// Alles läuft lokal auf dem Gerät (WebGPU, sonst CPU): Fotos werden nicht hochgeladen.
+import * as ort from './ort/ort.webgpu.min.mjs';
+
+ort.env.wasm.wasmPaths = new URL('./ort/', import.meta.url).href;
+ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1)) : 1;
+ort.env.logLevel = 'error';
+
+// ---------- Plattform ----------
+const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const MOBIL = IOS || /Android/i.test(navigator.userAgent);
+const MAUS = matchMedia('(hover: hover) and (pointer: fine)').matches;
+const MAX_PIXEL = IOS ? 16_000_000 : 64_000_000;   // Safari auf iPhone/iPad: Canvas max. ca. 16,7 MP
+const MAX_KANTE = 16_384;
+const MAX_QUELLE = IOS ? 12_000_000 : 24_000_000;  // größere Fotos werden beim Öffnen verkleinert
+
+// ---------- KI-Konstanten ----------
+const KACHEL = 224, RAND = 16, T = KACHEL + 2 * RAND;   // Kachel 224 px + 16 px Überlappung je Seite
+const S = 4;                                           // alle Hochskalierungsmodelle rechnen 4×
+const MODELL_CACHE = 'bildschaerfer-modelle-v2';
+const teile = (name, n) => Array.from({ length: n }, (_, i) => `modelle/${name}.onnx.teil${i}`);
+const MODELLE = {
+  foto: { teile: teile('foto', 2), bytes: 33_813_527, gross: true, kachel: true,
+    info: 'Real-ESRGAN x4plus · beste Qualität für Fotos · 34 MB, wird einmalig geladen' },
+  schnell: { teile: ['modelle/schnell.onnx'], bytes: 2_451_153, gross: true, kachel: true,
+    info: 'Real-ESRGAN general v3 · viel schneller, weniger Detail · für 8×/16× ungeeignet' },
+  grafik: { teile: ['modelle/grafik.onnx'], bytes: 9_046_507, gross: true, kachel: true,
+    info: 'Real-ESRGAN anime 6B · für Zeichnungen, Grafiken, Comics (ohne Gesichtsrestaurierung)' },
+  erkennung: { teile: ['modelle/erkennung.onnx'], bytes: 1_737_359, gross: false, kachel: false },
+  gesicht: { teile: teile('gesicht', 5), bytes: 85_530_894, gross: true, kachel: false },
+};
+// FFHQ-Schablone (5 Punkte: Augen, Nase, Mundwinkel) für 512×512 – wie facexlib/GFPGAN
+const VORLAGE = [[192.98138, 239.94708], [318.90277, 240.1936], [256.63416, 314.01935],
+  [201.26117, 371.41043], [313.08905, 371.15118]];
+
+// ---------- Hilfen ----------
+const $ = id => document.getElementById(id);
+const lsGet = (k, d) => { try { return localStorage.getItem('bs_' + k) ?? d; } catch { return d; } };
+const lsSet = (k, v) => { try { localStorage.setItem('bs_' + k, v); } catch { /* egal */ } };
+const neuCanvas = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+const freigeben = c => { if (c) { c.width = 0; c.height = 0; } };
+const pause = () => new Promise(r => setTimeout(r, 0));
+const mp = n => (n / 1e6).toLocaleString('de-DE', { maximumFractionDigits: 1 });
+const ctx2d = c => c.getContext('2d', { willReadFrequently: true });
+class Abbruch extends Error {}
+
+function status(text, warn = false) {
+  const el = $('status'); el.textContent = text; el.classList.toggle('warn', warn);
+}
+
+// ---------- Zustand ----------
+const st = {
+  quelle: $('cv-vorher'), geladen: false, name: 'bild', entsaettigt: false,
+  ki: null, kiFaktor: 0, gesichter: null,
+  modell: MODELLE[lsGet('modell', 'foto')]?.kachel ? lsGet('modell', 'foto') : 'foto',
+  faktor: 4,
+  mehrfach: lsGet('mehrfach', '1') === '1',
+  format: lsGet('format', 'image/png'),
+  laeuft: false, abbruch: false,
+  basis: null, blur: null, ausgabe: null, export: null,
+  gpu: null,
+};
+const sitzungen = {};
+
+// ---------- Segment-Schalter ----------
+function segment(id, wert, beiWechsel) {
+  const el = $(id);
+  const setze = v => { for (const b of el.children) b.classList.toggle('an', b.dataset.v === String(v)); };
+  el.addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (!b || b.disabled || st.laeuft) return;
+    setze(b.dataset.v); beiWechsel(b.dataset.v);
+  });
+  setze(wert);
+  return setze;
+}
+segment('seg-modell', st.modell, v => { st.modell = v; lsSet('modell', v); $('modell-info').textContent = MODELLE[v].info; });
+$('modell-info').textContent = MODELLE[st.modell].info;
+const setzeFaktor = segment('seg-faktor', st.faktor, v => { st.faktor = +v; faktorGeaendert(); });
+segment('seg-format', st.format, v => { st.format = v; lsSet('format', v); exportVerwerfen(); });
+$('cb-mehrfach').checked = st.mehrfach;
+$('cb-mehrfach').addEventListener('change', e => { st.mehrfach = e.target.checked; lsSet('mehrfach', st.mehrfach ? '1' : '0'); });
+$('cb-gesichter').checked = lsGet('gesichter', '1') === '1';
+$('gesicht-optionen').hidden = !$('cb-gesichter').checked;
+$('cb-gesichter').addEventListener('change', e => {
+  lsSet('gesichter', e.target.checked ? '1' : '0');
+  $('gesicht-optionen').hidden = !e.target.checked;
+  if (e.target.checked && st.ki && !st.gesichter) status('Für die Gesichtsrestaurierung bitte erneut „Bild verbessern“ tippen.', true);
+  if (st.ki) basisNeu();
+});
+if (MAUS) { $('hilfe-touch').hidden = true; $('hilfe-maus').hidden = false; $('leer-pc').hidden = false; }
+
+// ---------- Foto öffnen (Auswahl, Drag & Drop, Einfügen) ----------
+$('b-oeffnen').onclick = $('b-oeffnen2').onclick = () => { if (!st.laeuft) $('datei').click(); };
+$('datei').addEventListener('change', async e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (f) await bildLaden(f);
+});
+const bildDatei = liste => [...(liste || [])].find(f => f.type.startsWith('image/') || /\.(heic|heif)$/i.test(f.name));
+document.addEventListener('dragover', e => { e.preventDefault(); $('viewer').classList.add('ziel'); });
+document.addEventListener('dragleave', e => { if (!e.relatedTarget) $('viewer').classList.remove('ziel'); });
+document.addEventListener('drop', e => {
+  e.preventDefault(); $('viewer').classList.remove('ziel');
+  const f = bildDatei(e.dataTransfer?.files);
+  if (f && !st.laeuft) bildLaden(f);
+});
+window.addEventListener('paste', e => {
+  const f = bildDatei(e.clipboardData?.files);
+  if (f && !st.laeuft) { e.preventDefault(); bildLaden(f); }
+});
+
+function entsaettigtPruefen(c) {   // Schwarzweiß- oder Sepiafoto? (geringe Farbsättigung)
+  const p = neuCanvas(128, 128), x = ctx2d(p);
+  x.drawImage(c, 0, 0, 128, 128);
+  const d = x.getImageData(0, 0, 128, 128).data; let summe = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const cb = -0.1687 * d[i] - 0.3313 * d[i + 1] + 0.5 * d[i + 2], cr = 0.5 * d[i] - 0.4187 * d[i + 1] - 0.0813 * d[i + 2];
+    summe += Math.hypot(cb, cr);
+  }
+  freigeben(p);
+  return summe / (128 * 128) < 12;
+}
+
+async function bildLaden(datei) {
+  const url = URL.createObjectURL(datei);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    let w = img.naturalWidth, h = img.naturalHeight, hinweis = '';
+    if (w * h > MAX_QUELLE) {
+      const f = Math.sqrt(MAX_QUELLE / (w * h));
+      hinweis = ` – zum Rechnen verkleinert von ${w}×${h}`;
+      w = Math.floor(w * f); h = Math.floor(h * f);
+    }
+    const c = st.quelle;
+    c.width = w; c.height = h;
+    const x = ctx2d(c);
+    x.fillStyle = '#fff'; x.fillRect(0, 0, w, h);   // Transparenz -> weiß
+    x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high';
+    x.drawImage(img, 0, 0, w, h);
+    freigeben(st.ki); st.ki = null; st.kiFaktor = 0; st.gesichter = null;
+    st.geladen = true;
+    st.entsaettigt = entsaettigtPruefen(c);
+    st.name = (datei.name || 'bild').replace(/\.[^.]+$/, '') || 'bild';
+    const lang = Math.max(w, h);
+    st.faktor = lang <= 700 ? 8 : lang <= 1200 ? 4 : lang <= 3000 ? 2 : 1;
+    faktorKnoepfe();
+    $('leer').hidden = true;
+    bedienbar();
+    basisNeu(true);
+    status(`${w}×${h} px${hinweis}${st.entsaettigt ? ' · Schwarzweiß/Sepia erkannt' : ''} – jetzt „Bild verbessern“ tippen.`);
+  } catch (err) {
+    const heic = /\.(heic|heif)$/i.test(datei.name) && !IOS;
+    status(heic ? 'HEIC-Fotos kann nur Safari öffnen – bitte am PC als JPEG exportieren oder Safari nutzen.'
+      : 'Dieses Bild kann nicht geöffnet werden: ' + (err.message || err), true);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function faktorKnoepfe() {
+  if (!st.geladen) return;
+  const w = st.quelle.width, h = st.quelle.height;
+  let bester = 1;
+  for (const b of $('seg-faktor').children) {
+    const f = +b.dataset.v, zuGross = w * h * f * f > MAX_PIXEL || Math.max(w, h) * f > MAX_KANTE;
+    b.disabled = zuGross;
+    b.title = zuGross ? `Zu groß für diesen Browser (max. ${mp(MAX_PIXEL)} Megapixel)` : '';
+    if (!zuGross) bester = f;
+  }
+  if ($('seg-faktor').querySelector(`[data-v="${st.faktor}"]`).disabled) st.faktor = bester;
+  setzeFaktor(st.faktor);
+  groesseAnzeigen();
+}
+
+function groesseAnzeigen() {
+  if (!st.geladen) { $('groesse').textContent = ''; return; }
+  const w = st.quelle.width, h = st.quelle.height, f = st.faktor;
+  $('groesse').textContent = `${w}×${h} → ${w * f}×${h * f} px (${mp(w * h * f * f)} MP)`;
+}
+
+function faktorGeaendert() {
+  groesseAnzeigen();
+  if (st.ki) {
+    const sollKi = st.mehrfach ? st.faktor : Math.min(st.faktor, S);
+    if (sollKi > st.kiFaktor) {
+      status(`Hinweis: KI-Ergebnis ist ${st.kiFaktor}× – für echte ${st.faktor}× bitte erneut „Bild verbessern“ (jetzt nur klassisch vergrößert).`, true);
+    }
+    basisNeu();
+  }
+}
+
+// ---------- KI: Modelle laden ----------
+async function modellBytes(key, fortschritt) {
+  const m = MODELLE[key];
+  let cache = null;
+  try { cache = await caches.open(MODELL_CACHE); } catch { /* privat / nicht verfügbar */ }
+  const stuecke = []; let geladen = 0;
+  for (const url of m.teile) {
+    const treffer = cache && await cache.match(url);
+    if (treffer) {
+      const buf = new Uint8Array(await treffer.arrayBuffer());
+      geladen += buf.length; stuecke.push(buf); fortschritt(geladen, m.bytes);
+      continue;
+    }
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`Modell-Download fehlgeschlagen (${r.status}): ${url}`);
+    const leser = r.body.getReader(), teil = [];
+    for (;;) {
+      const { done, value } = await leser.read();
+      if (done) break;
+      if (st.abbruch) { leser.cancel(); throw new Abbruch(); }
+      teil.push(value); geladen += value.length; fortschritt(geladen, m.bytes);
+    }
+    const blob = new Blob(teil);
+    if (cache) { try { await cache.put(url, new Response(blob)); } catch { /* Speicher voll */ } }
+    stuecke.push(new Uint8Array(await blob.arrayBuffer()));
+  }
+  const ges = new Uint8Array(stuecke.reduce((s, t) => s + t.length, 0));
+  let pos = 0; for (const t of stuecke) { ges.set(t, pos); pos += t.length; }
+  return ges;
+}
+
+function geraetAnzeigen(gpu) {
+  const kerne = ort.env.wasm.numThreads;
+  $('geraet').innerHTML = gpu ? 'KI-Rechner: <b>Grafikchip (WebGPU)</b>'
+    : `KI-Rechner: CPU (${kerne} ${kerne === 1 ? 'Kern' : 'Kerne'}) – deutlich langsamer, WebGPU nicht verfügbar`;
+}
+
+async function sitzung(key, fortschritt = () => {}, nurCpu = key === 'erkennung') {
+  if (sitzungen[key] && !(nurCpu && sitzungen[key].geraet !== 'CPU')) return sitzungen[key];
+  if (sitzungen[key]) { try { await sitzungen[key].s.release(); } catch { /* egal */ } delete sitzungen[key]; }
+  if (MODELLE[key].gross) {                     // Speicher sparen: nur ein großes Modell gleichzeitig
+    for (const k of Object.keys(sitzungen)) {
+      if (!MODELLE[k].gross) continue;
+      try { await sitzungen[k].s.release(); } catch { /* egal */ }
+      delete sitzungen[k];
+    }
+  }
+  const bytes = await modellBytes(key, fortschritt);
+  await pause();
+  const opt = { graphOptimizationLevel: 'all', extra: { session: { disable_quant_qdq: '1' } } };
+  if (MODELLE[key].kachel) opt.freeDimensionOverrides = { h: T, w: T };
+  let s = null, gpu = false;
+  if (!nurCpu && st.gpu !== false && navigator.gpu) {
+    try {
+      s = await ort.InferenceSession.create(bytes.slice(), { ...opt, executionProviders: ['webgpu'] });
+      gpu = true;
+    } catch (e) { console.warn('WebGPU nicht nutzbar, nehme CPU:', e); }
+  }
+  if (!s) s = await ort.InferenceSession.create(bytes, { ...opt, executionProviders: ['wasm'] });
+  if (MODELLE[key].kachel) { st.gpu = gpu; geraetAnzeigen(gpu); }
+  return (sitzungen[key] = { s, geraet: gpu ? 'Grafikchip' : 'CPU' });
+}
+
+// ---------- KI: Hochskalieren ----------
+// Ein Durchgang: quelle (Canvas) -> neues Canvas zw×zh. Kacheln werden direkt in Zielgröße eingesetzt.
+async function durchgang(quelle, zw, zh, sitz, tick) {
+  const w = quelle.width, h = quelle.height;
+  const px = ctx2d(quelle).getImageData(0, 0, w, h).data;
+  const ziel = neuCanvas(zw, zh), zctx = ziel.getContext('2d');
+  zctx.imageSmoothingEnabled = true; zctx.imageSmoothingQuality = 'high';
+  const rx = zw / w, ry = zh / h;
+  const OT = T * S, op = OT * OT, ebene = T * T;
+  const kachelC = neuCanvas(KACHEL * S, KACHEL * S), kctx = kachelC.getContext('2d');
+  const eingabe = new Float32Array(3 * ebene);
+
+  for (let y = 0; y < h; y += KACHEL) {
+    for (let x = 0; x < w; x += KACHEL) {
+      if (st.abbruch) throw new Abbruch();
+      const cw = Math.min(KACHEL, w - x), ch = Math.min(KACHEL, h - y);
+      // Eingabe T×T mit Überlappung; außerhalb des Bildes wird der Rand wiederholt
+      for (let ty = 0; ty < T; ty++) {
+        const zeile = Math.min(h - 1, Math.max(0, y - RAND + ty)) * w;
+        for (let tx = 0; tx < T; tx++) {
+          const i = (zeile + Math.min(w - 1, Math.max(0, x - RAND + tx))) * 4, o = ty * T + tx;
+          eingabe[o] = px[i] / 255; eingabe[ebene + o] = px[i + 1] / 255; eingabe[2 * ebene + o] = px[i + 2] / 255;
+        }
+      }
+      const erg = await sitz.s.run({ input: new ort.Tensor('float32', eingabe, [1, 3, T, T]) });
+      const d = erg.output.data;
+      const ow = cw * S, oh = ch * S, o0 = RAND * S;   // nur den Kern (ohne Überlappung) übernehmen
+      const bild = kctx.createImageData(ow, oh), b = bild.data;
+      for (let yy = 0; yy < oh; yy++) {
+        const zeile = (o0 + yy) * OT + o0;
+        let j = yy * ow * 4;
+        for (let xx = 0; xx < ow; xx++, j += 4) {
+          const k = zeile + xx;
+          b[j] = d[k] * 255; b[j + 1] = d[op + k] * 255; b[j + 2] = d[2 * op + k] * 255; b[j + 3] = 255;
+        }
+      }
+      erg.output.dispose?.();
+      const dx = Math.round(x * rx), dy = Math.round(y * ry);
+      const dw = Math.round((x + cw) * rx) - dx, dh = Math.round((y + ch) * ry) - dy;
+      if (dw === ow && dh === oh) zctx.putImageData(bild, dx, dy);
+      else { kctx.putImageData(bild, 0, 0); zctx.drawImage(kachelC, 0, 0, ow, oh, dx, dy, dw, dh); }
+      tick();
+      await pause();
+    }
+  }
+  freigeben(kachelC);
+  return ziel;
+}
+
+// ---------- KI: Gesichter ----------
+let MASKE = null;
+function maske512() {   // weiche Kante: Quadrat 26 px eingerückt, Gauß σ=8 (wie facexlib bei 512 px)
+  if (MASKE) return MASKE;
+  const N = 512, r = 26, sig = 8, R = 25;
+  const m = new Float32Array(N * N), t = new Float32Array(N * N), k = new Float32Array(2 * R + 1);
+  for (let y = r; y < N - r; y++) for (let x = r; x < N - r; x++) m[y * N + x] = 1;
+  let s = 0; for (let i = -R; i <= R; i++) { k[i + R] = Math.exp(-i * i / (2 * sig * sig)); s += k[i + R]; }
+  for (let i = 0; i < k.length; i++) k[i] /= s;
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    let v = 0; for (let i = -R; i <= R; i++) { const xx = x + i; if (xx >= 0 && xx < N) v += m[y * N + xx] * k[i + R]; }
+    t[y * N + x] = v;
+  }
+  MASKE = new Uint8ClampedArray(N * N);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    let v = 0; for (let i = -R; i <= R; i++) { const yy = y + i; if (yy >= 0 && yy < N) v += t[yy * N + x] * k[i + R]; }
+    MASKE[y * N + x] = v * 255;
+  }
+  return MASKE;
+}
+
+function ueberlappung(a, b) {
+  const iw = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])), ih = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+  const s = iw * ih;
+  return s / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - s);
+}
+
+// RetinaFace: Eingabe auf ~1024 px (lange Seite), Ausgabe Gesichter mit 5 Merkmalspunkten in Quellkoordinaten
+async function gesichterFinden(quelle, sitz) {
+  const w = quelle.width, h = quelle.height;
+  const ds = Math.min(1024 / Math.max(w, h), 3);
+  const dw = Math.max(32, Math.round(w * ds)), dh = Math.max(32, Math.round(h * ds));
+  const pw = Math.ceil(dw / 32) * 32, ph = Math.ceil(dh / 32) * 32;
+  const c = neuCanvas(pw, ph), x = ctx2d(c);
+  x.fillStyle = '#000'; x.fillRect(0, 0, pw, ph);
+  x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high';
+  x.drawImage(quelle, 0, 0, dw, dh);
+  const px = x.getImageData(0, 0, pw, ph).data; freigeben(c);
+  const n = pw * ph, inp = new Float32Array(3 * n);
+  for (let i = 0, j = 0; i < n; i++, j += 4) { inp[i] = px[j] / 255; inp[n + i] = px[j + 1] / 255; inp[2 * n + i] = px[j + 2] / 255; }
+  const r = await sitz.s.run({ input: new ort.Tensor('float32', inp, [1, 3, ph, pw]) });
+  const loc = r.loc.data, conf = r.conf.data, lmk = r.landm.data;
+  const kand = []; let idx = 0;
+  for (const [step, groessen] of [[8, [16, 32]], [16, [64, 128]], [32, [256, 512]]]) {
+    const fh = Math.ceil(ph / step), fw = Math.ceil(pw / step);
+    for (let i = 0; i < fh; i++) for (let j = 0; j < fw; j++) for (const g of groessen) {
+      if (conf[idx] > 0.8) {
+        const pcx = (j + 0.5) * step / pw, pcy = (i + 0.5) * step / ph, psx = g / pw, psy = g / ph, l = idx * 4;
+        const cx = pcx + loc[l] * 0.1 * psx, cy = pcy + loc[l + 1] * 0.1 * psy;
+        const bw = psx * Math.exp(loc[l + 2] * 0.2), bh = psy * Math.exp(loc[l + 3] * 0.2);
+        const lm = [];
+        for (let k = 0; k < 5; k++) lm.push([(pcx + lmk[idx * 10 + 2 * k] * 0.1 * psx) * pw / ds, (pcy + lmk[idx * 10 + 2 * k + 1] * 0.1 * psy) * ph / ds]);
+        kand.push({ box: [(cx - bw / 2) * pw / ds, (cy - bh / 2) * ph / ds, (cx + bw / 2) * pw / ds, (cy + bh / 2) * ph / ds], score: conf[idx], lm });
+      }
+      idx++;
+    }
+  }
+  for (const t of Object.values(r)) t.dispose?.();
+  if (idx !== conf.length) console.warn('RetinaFace: Ankerzahl passt nicht', idx, conf.length);
+  kand.sort((a, b) => b.score - a.score);
+  const behalten = [];
+  for (const k of kand) if (behalten.every(b => ueberlappung(b.box, k.box) <= 0.4)) behalten.push(k);
+  return behalten.filter(k => Math.hypot(k.lm[0][0] - k.lm[1][0], k.lm[0][1] - k.lm[1][1]) >= 5);
+}
+
+function aehnlichkeit(p, q) {   // kleinste Quadrate: q ≈ [[a,-b],[b,a]]·p + t
+  let pmx = 0, pmy = 0, qmx = 0, qmy = 0;
+  for (let i = 0; i < 5; i++) { pmx += p[i][0] / 5; pmy += p[i][1] / 5; qmx += q[i][0] / 5; qmy += q[i][1] / 5; }
+  let n = 0, sa = 0, sb = 0;
+  for (let i = 0; i < 5; i++) {
+    const px = p[i][0] - pmx, py = p[i][1] - pmy, qx = q[i][0] - qmx, qy = q[i][1] - qmy;
+    n += px * px + py * py; sa += px * qx + py * qy; sb += px * qy - py * qx;
+  }
+  const a = sa / n, b = sb / n;
+  return { a, b, tx: qmx - (a * pmx - b * pmy), ty: qmy - (b * pmx + a * pmy) };
+}
+
+async function gesichtRestaurieren(quelle, f, sitz) {
+  const M = aehnlichkeit(f.lm, VORLAGE);
+  const c = neuCanvas(512, 512), x = ctx2d(c);
+  x.fillStyle = 'rgb(135,133,132)'; x.fillRect(0, 0, 512, 512);   // Rand wie facexlib
+  x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high';
+  x.setTransform(M.a, M.b, -M.b, M.a, M.tx, M.ty);
+  x.drawImage(quelle, 0, 0);
+  x.setTransform(1, 0, 0, 1, 0, 0);
+  const px = x.getImageData(0, 0, 512, 512).data, n = 512 * 512, inp = new Float32Array(3 * n);
+  for (let i = 0, j = 0; i < n; i++, j += 4) { inp[i] = px[j] / 255; inp[n + i] = px[j + 1] / 255; inp[2 * n + i] = px[j + 2] / 255; }
+  const r = await sitz.s.run({ input: new ort.Tensor('float32', inp, [1, 3, 512, 512]) });
+  const d = r.output.data, bild = x.createImageData(512, 512), b = bild.data, m = maske512();
+  for (let i = 0, j = 0; i < n; i++, j += 4) {
+    let R = d[i] * 255, G = d[n + i] * 255, B = d[2 * n + i] * 255;
+    if (st.entsaettigt) {   // Helligkeit von der KI, Farbton vom Original (Schwarzweiß/Sepia bleibt erhalten)
+      const Y = 0.299 * R + 0.587 * G + 0.114 * B;
+      const cb = -0.168736 * px[j] - 0.331264 * px[j + 1] + 0.5 * px[j + 2];
+      const cr = 0.5 * px[j] - 0.418688 * px[j + 1] - 0.081312 * px[j + 2];
+      R = Y + 1.402 * cr; G = Y - 0.344136 * cb - 0.714136 * cr; B = Y + 1.772 * cb;
+    }
+    b[j] = R; b[j + 1] = G; b[j + 2] = B; b[j + 3] = m[i];
+  }
+  r.output.dispose?.();
+  x.putImageData(bild, 0, 0);
+  const D = M.a * M.a + M.b * M.b;   // Umkehrabbildung Gesicht -> Quelle (Canvas-Matrix a,b,c,d,e,f)
+  const G = [M.a / D, -M.b / D, M.b / D, M.a / D, -(M.a * M.tx + M.b * M.ty) / D, (M.b * M.tx - M.a * M.ty) / D];
+  return { canvas: c, G };
+}
+
+// ---------- KI: Ablauf ----------
+let wachSperre = null;
+async function wachHalten(an) {
+  try {
+    if (an && 'wakeLock' in navigator) wachSperre = await navigator.wakeLock.request('screen');
+    else if (!an && wachSperre) { await wachSperre.release(); wachSperre = null; }
+  } catch { /* nicht unterstützt */ }
+}
+
+$('b-ki').onclick = kiStarten;
+$('b-abbruch').onclick = () => { st.abbruch = true; status('Wird abgebrochen …'); };
+
+async function kiStarten() {
+  if (!st.geladen || st.laeuft) return;
+  const w = st.quelle.width, h = st.quelle.height, F = st.faktor;
+  let n = 1;
+  while (st.mehrfach && S ** n < F) n++;
+  const zielF = n === 1 ? Math.min(F, S) : F;
+  const eingaben = [[w, h]];
+  for (let i = 1; i < n; i++) {
+    const t = zielF / S ** (n - i);
+    eingaben.push([Math.max(1, Math.round(w * t)), Math.max(1, Math.round(h * t))]);
+  }
+  const kacheln = eingaben.reduce((s, [a, b]) => s + Math.ceil(a / KACHEL) * Math.ceil(b / KACHEL), 0);
+  const grenze = st.gpu === false ? 60 : 400;
+  if (kacheln > grenze && !confirm(`Das sind ${kacheln} Rechenschritte und kann mehrere Minuten dauern.\nTipp: kleinere Vergrößerung oder Modell „Schnell“.\n\nTrotzdem starten?`)) return;
+  const mitGesichtern = $('cb-gesichter').checked && st.modell !== 'grafik';
+
+  st.laeuft = true; st.abbruch = false; bedienbar();
+  $('lauf').classList.add('an');
+  const balken = $('fortschritt');
+  const laden = name => (a, b) => { balken.max = b; balken.value = a; status(`Lade ${name} (einmalig): ${mp(a)} von ${mp(b)} MB …`); };
+  await wachHalten(true);
+  const t0 = performance.now();
+  try {
+    // 1) Hochskalieren
+    const sitz = await sitzung(st.modell, laden('KI-Modell'));
+    balken.max = kacheln; balken.value = 0;
+    let fertig = 0; const tk = performance.now();
+    let bild = st.quelle;
+    for (let i = 0; i < n; i++) {
+      const [zw, zh] = i === n - 1 ? [w * zielF, h * zielF] : eingaben[i + 1];
+      const vorher = bild;
+      bild = await durchgang(bild, zw, zh, sitz, () => {
+        fertig++; balken.value = fertig;
+        const rest = (performance.now() - tk) / fertig * (kacheln - fertig) / 1000;
+        status(`${n > 1 ? `Durchgang ${i + 1}/${n} · ` : ''}Hochskalieren ${Math.round(fertig / kacheln * 100)} % · noch ca. ${Math.ceil(rest)} s – Bildschirm anlassen`);
+      });
+      if (vorher !== st.quelle) freigeben(vorher);
+    }
+    freigeben(st.ki);
+    st.ki = bild; st.kiFaktor = zielF; st.gesichter = null;
+
+    // 2) Gesichter restaurieren
+    let anzahl = 0;
+    if (mitGesichtern) {
+      status('Suche Gesichter …');
+      const gefunden = await gesichterFinden(st.quelle, await sitzung('erkennung'));
+      if (gefunden.length) {
+        let gfp = await sitzung('gesicht', laden('Gesichts-KI'));
+        balken.max = gefunden.length; balken.value = 0;
+        const liste = [];
+        for (let i = 0; i < gefunden.length; i++) {
+          if (st.abbruch) throw new Abbruch();
+          status(`Restauriere Gesicht ${i + 1} von ${gefunden.length} …`);
+          try {
+            liste.push(await gesichtRestaurieren(st.quelle, gefunden[i], gfp));
+          } catch (e) {
+            if (gfp.geraet === 'CPU') throw e;
+            console.warn('Gesichts-KI auf dem Grafikchip fehlgeschlagen, nehme CPU:', e);
+            status('Grafikchip-Speicher knapp – Gesichts-KI wechselt auf CPU …');
+            gfp = await sitzung('gesicht', laden('Gesichts-KI'), true);
+            liste.push(await gesichtRestaurieren(st.quelle, gefunden[i], gfp));
+          }
+          balken.value = i + 1;
+          await pause();
+        }
+        st.gesichter = liste; anzahl = liste.length;
+      }
+    }
+    basisNeu();
+    const sek = ((performance.now() - t0) / 1000).toFixed(1);
+    const gText = mitGesichtern ? (anzahl ? ` · ${anzahl} ${anzahl === 1 ? 'Gesicht' : 'Gesichter'} restauriert` : ' · keine Gesichter gefunden') : '';
+    status(`Fertig in ${sek} s${gText}. Griff ziehen zum Vergleichen, hineinzoomen für Details.`);
+  } catch (e) {
+    if (e instanceof Abbruch) status('Abgebrochen.');
+    else { console.error(e); status('Fehler: ' + (e.message || e) + ' – Tipp: kleinere Vergrößerung oder Modell „Schnell“.', true); }
+  } finally {
+    st.laeuft = false; st.abbruch = false;
+    $('lauf').classList.remove('an');
+    bedienbar(); wachHalten(false);
+  }
+}
+
+function bedienbar() {
+  const da = st.geladen;
+  $('b-ki').disabled = !da || st.laeuft;
+  $('b-sichern').disabled = !da || st.laeuft;
+  $('b-oeffnen').disabled = st.laeuft;
+  for (const id of ['b-links', 'b-rechts', 'b-spiegeln']) $(id).disabled = !da || st.laeuft;
+}
+
+// ---------- Bearbeitungskette ----------
+// Basis = KI-Ergebnis in Zielgröße, gemischt mit klassischer Vergrößerung, darüber restaurierte Gesichter
+function basisNeu(neu = false) {
+  if (!st.geladen) return;
+  const c = $('cv-nachher');
+  const altW = c.width;
+  let W = st.quelle.width, H = st.quelle.height;
+  if (st.ki) { W *= st.faktor; H *= st.faktor; }
+  if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+  const x = ctx2d(c);
+  x.setTransform(1, 0, 0, 1, 0, 0);
+  x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high';
+  x.globalAlpha = 1;
+  if (st.ki) {
+    x.drawImage(st.ki, 0, 0, W, H);
+    const a = +$('sl-anteil').value / 100;
+    if (a < 1) { x.globalAlpha = 1 - a; x.drawImage(st.quelle, 0, 0, W, H); x.globalAlpha = 1; }
+    const staerke = +$('sl-gesicht').value / 100;
+    if (st.gesichter && $('cb-gesichter').checked && staerke > 0) {
+      const U = W / st.quelle.width;
+      x.globalAlpha = staerke;
+      for (const g of st.gesichter) {
+        const G = g.G;
+        x.setTransform(U * G[0], U * G[1], U * G[2], U * G[3], U * G[4], U * G[5]);
+        x.drawImage(g.canvas, 0, 0);
+      }
+      x.setTransform(1, 0, 0, 1, 0, 0); x.globalAlpha = 1;
+    }
+  } else {
+    x.drawImage(st.quelle, 0, 0);
+  }
+  st.basis = x.getImageData(0, 0, W, H);
+  st.blur = null; st.ausgabe = null;
+  exportVerwerfen();
+  feinschliff();
+  ansichtGroesse(altW, neu);
+}
+
+function weichzeichnen(src, W, H) {   // Binomialfilter 5×5 (≈ Gauß σ=1), getrennt
+  const tmp = new Uint16Array(src.length), dst = new Uint8ClampedArray(src.length);
+  for (let y = 0; y < H; y++) {
+    const r = y * W;
+    for (let x = 0; x < W; x++) {
+      const i = (r + x) * 4, a0 = (r + Math.max(0, x - 2)) * 4, a1 = (r + Math.max(0, x - 1)) * 4;
+      const a3 = (r + Math.min(W - 1, x + 1)) * 4, a4 = (r + Math.min(W - 1, x + 2)) * 4;
+      for (let k = 0; k < 3; k++) tmp[i + k] = src[a0 + k] + 4 * src[a1 + k] + 6 * src[i + k] + 4 * src[a3 + k] + src[a4 + k];
+    }
+  }
+  for (let y = 0; y < H; y++) {
+    const y0 = Math.max(0, y - 2) * W, y1 = Math.max(0, y - 1) * W, y3 = Math.min(H - 1, y + 1) * W, y4 = Math.min(H - 1, y + 2) * W;
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4;
+      for (let k = 0; k < 3; k++) {
+        dst[i + k] = (tmp[(y0 + x) * 4 + k] + 4 * tmp[(y1 + x) * 4 + k] + 6 * tmp[i + k] + 4 * tmp[(y3 + x) * 4 + k] + tmp[(y4 + x) * 4 + k]) / 256;
+      }
+    }
+  }
+  return dst;
+}
+
+function feinschliff() {
+  if (!st.basis) return;
+  const x = $('cv-nachher').getContext('2d');
+  const hell = +$('sl-hell').value, kon = +$('sl-kontrast').value, sat = +$('sl-saett').value, sch = +$('sl-schaerfe').value;
+  if (!hell && !kon && !sat && !sch) { x.putImageData(st.basis, 0, 0); return; }
+  const { width: W, height: H, data: b } = st.basis;
+  if (sch && !st.blur) st.blur = weichzeichnen(b, W, H);
+  if (!st.ausgabe) st.ausgabe = new ImageData(W, H);
+  const o = st.ausgabe.data, bl = st.blur;
+  const f = 2 ** (kon / 100), lut = new Uint8ClampedArray(256);
+  for (let i = 0; i < 256; i++) lut[i] = (i - 128) * f + 128 + hell * 1.28;
+  const s = 1 + sat / 100, a = sch / 100 * 1.5;
+  for (let i = 0; i < b.length; i += 4) {
+    let r = b[i], g = b[i + 1], c = b[i + 2];
+    if (a) {
+      r += a * (r - bl[i]); g += a * (g - bl[i + 1]); c += a * (c - bl[i + 2]);
+      r = r < 0 ? 0 : r > 255 ? 255 : r; g = g < 0 ? 0 : g > 255 ? 255 : g; c = c < 0 ? 0 : c > 255 ? 255 : c;
+    }
+    r = lut[r | 0]; g = lut[g | 0]; c = lut[c | 0];
+    if (s !== 1) {
+      const yv = 0.299 * r + 0.587 * g + 0.114 * c;
+      r = yv + (r - yv) * s; g = yv + (g - yv) * s; c = yv + (c - yv) * s;
+    }
+    o[i] = r; o[i + 1] = g; o[i + 2] = c; o[i + 3] = 255;
+  }
+  x.putImageData(st.ausgabe, 0, 0);
+}
+
+let rafGeplant = false;
+function bald(fn) {
+  if (rafGeplant) return;
+  rafGeplant = true;
+  requestAnimationFrame(() => { rafGeplant = false; fn(); });
+}
+const regler = { 'sl-hell': '', 'sl-kontrast': '', 'sl-saett': '', 'sl-schaerfe': '', 'sl-anteil': ' %', 'sl-gesicht': ' %' };
+for (const [id, einheit] of Object.entries(regler)) {
+  const el = $(id), wert = $('w-' + id.slice(3));
+  const zeige = () => { wert.textContent = el.value + einheit; };
+  el.addEventListener('input', () => {
+    zeige(); exportVerwerfen();
+    if (id === 'sl-anteil' || id === 'sl-gesicht') bald(() => basisNeu()); else bald(feinschliff);
+  });
+  el.addEventListener('dblclick', () => { el.value = einheit ? 100 : 0; el.dispatchEvent(new Event('input')); });
+  zeige();
+}
+$('b-reset').onclick = () => {
+  for (const id of ['sl-hell', 'sl-kontrast', 'sl-saett', 'sl-schaerfe']) { $(id).value = 0; $('w-' + id.slice(3)).textContent = '0'; }
+  exportVerwerfen(); feinschliff();
+};
+
+// Drehen/Spiegeln: Canvas neu zeichnen; Gesichts-Matrizen mitdrehen
+const verketten = (P, Q) => [P[0] * Q[0] + P[2] * Q[1], P[1] * Q[0] + P[3] * Q[1], P[0] * Q[2] + P[2] * Q[3],
+  P[1] * Q[2] + P[3] * Q[3], P[0] * Q[4] + P[2] * Q[5] + P[4], P[1] * Q[4] + P[3] * Q[5] + P[5]];
+function drehMatrix(art, w, h) {
+  return art === 'rechts' ? [0, 1, -1, 0, h, 0] : art === 'links' ? [0, -1, 1, 0, 0, w] : [-1, 0, 0, 1, w, 0];
+}
+function gedreht(c, art) {
+  const w = c.width, h = c.height, quer = art !== 'spiegeln';
+  const n = neuCanvas(quer ? h : w, quer ? w : h), x = n.getContext('2d');
+  x.setTransform(...drehMatrix(art, w, h));
+  x.drawImage(c, 0, 0);
+  return n;
+}
+for (const [id, art] of [['b-links', 'links'], ['b-rechts', 'rechts'], ['b-spiegeln', 'spiegeln']]) {
+  $(id).onclick = () => {
+    if (!st.geladen || st.laeuft) return;
+    const w = st.quelle.width, h = st.quelle.height;
+    const n = gedreht(st.quelle, art);
+    st.quelle.width = n.width; st.quelle.height = n.height;
+    ctx2d(st.quelle).drawImage(n, 0, 0); freigeben(n);
+    if (st.ki) { const k = gedreht(st.ki, art); freigeben(st.ki); st.ki = k; }
+    if (st.gesichter) { const R = drehMatrix(art, w, h); for (const g of st.gesichter) g.G = verketten(R, g.G); }
+    faktorKnoepfe(); basisNeu(true);
+  };
+}
+
+// ---------- Ansicht: Zoom, Verschieben, Vorher/Nachher ----------
+const viewer = $('viewer'), cvV = $('cv-vorher'), cvN = $('cv-nachher');
+const av = { z: 1, ox: 0, oy: 0, fit: true, split: 0.5, vergleich: true };
+
+function ansichtZeichnen() {
+  if (!st.geladen) return;
+  const W = cvN.width, H = cvN.height, vw = viewer.clientWidth;
+  for (const c of [cvV, cvN]) {
+    c.style.width = W + 'px'; c.style.height = H + 'px';
+    c.style.transform = `translate(${av.ox}px, ${av.oy}px) scale(${av.z})`;
+  }
+  const sx = av.split * vw;
+  $('clip').style.clipPath = av.vergleich ? `inset(0 0 0 ${sx}px)` : 'none';
+  cvV.style.visibility = av.vergleich ? 'visible' : 'hidden';
+  $('linie').hidden = !av.vergleich; $('linie').style.left = sx + 'px';
+  $('tag-vorher').hidden = $('tag-nachher').hidden = !av.vergleich;
+  $('zoominfo').hidden = false;
+  $('zoominfo').textContent = Math.round(av.z * devicePixelRatio * 100) + ' %';
+}
+
+function einpassen() {
+  if (!st.geladen) return;
+  const vw = viewer.clientWidth, vh = viewer.clientHeight, W = cvN.width, H = cvN.height;
+  av.z = Math.min(vw / W, vh / H) * 0.98;
+  av.ox = (vw - W * av.z) / 2; av.oy = (vh - H * av.z) / 2; av.fit = true;
+  ansichtZeichnen();
+}
+
+function zoomUm(px, py, zNeu) {
+  zNeu = Math.min(Math.max(zNeu, 0.01), 40);
+  av.ox = px - (px - av.ox) * zNeu / av.z; av.oy = py - (py - av.oy) * zNeu / av.z;
+  av.z = zNeu; av.fit = false;
+  ansichtZeichnen();
+}
+
+function ansichtGroesse(altW, neu) {
+  if (neu || av.fit || !altW) { einpassen(); return; }
+  if (altW !== cvN.width) av.z *= altW / cvN.width;   // gleicher Bildausschnitt bleibt sichtbar
+  ansichtZeichnen();
+}
+
+$('b-fit').onclick = einpassen;
+$('b-100').onclick = () => zoomUm(viewer.clientWidth / 2, viewer.clientHeight / 2, 1 / devicePixelRatio);
+$('cb-vergleich').addEventListener('change', e => { av.vergleich = e.target.checked; ansichtZeichnen(); });
+addEventListener('resize', () => (av.fit ? einpassen() : ansichtZeichnen()));
+document.addEventListener('gesturestart', e => e.preventDefault());
+
+const zeiger = new Map();
+let modus = null, pinch = null, letzterTipp = { t: 0, x: 0, y: 0 }, bewegt = 0;
+const pos = e => { const r = viewer.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+
+viewer.addEventListener('pointerdown', e => {
+  if (!st.geladen) return;
+  viewer.setPointerCapture(e.pointerId);
+  const p = pos(e);
+  zeiger.set(e.pointerId, p);
+  if (zeiger.size === 1) {
+    bewegt = 0;
+    modus = av.vergleich && Math.abs(p.x - av.split * viewer.clientWidth) < 24 ? 'split' : 'pan';
+  } else if (zeiger.size === 2) {
+    const [a, b] = [...zeiger.values()];
+    modus = 'pinch';
+    pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, m: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, z: av.z, ox: av.ox, oy: av.oy };
+  }
+});
+viewer.addEventListener('pointermove', e => {
+  if (!zeiger.has(e.pointerId)) {
+    if (st.geladen && MAUS) viewer.style.cursor = av.vergleich && Math.abs(pos(e).x - av.split * viewer.clientWidth) < 24 ? 'ew-resize' : 'grab';
+    return;
+  }
+  const p = pos(e), alt = zeiger.get(e.pointerId);
+  zeiger.set(e.pointerId, p);
+  bewegt += Math.abs(p.x - alt.x) + Math.abs(p.y - alt.y);
+  if (modus === 'split') {
+    av.split = Math.min(Math.max(p.x / viewer.clientWidth, 0), 1); ansichtZeichnen();
+  } else if (modus === 'pan' && zeiger.size === 1) {
+    av.ox += p.x - alt.x; av.oy += p.y - alt.y; av.fit = false; ansichtZeichnen();
+  } else if (modus === 'pinch' && zeiger.size >= 2) {
+    const [a, b] = [...zeiger.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y) || 1, m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const z = Math.min(Math.max(pinch.z * d / pinch.d, 0.01), 40);
+    av.ox = m.x - (pinch.m.x - pinch.ox) * z / pinch.z; av.oy = m.y - (pinch.m.y - pinch.oy) * z / pinch.z;
+    av.z = z; av.fit = false; ansichtZeichnen();
+  }
+});
+const loslassen = e => {
+  if (!zeiger.has(e.pointerId)) return;
+  const p = zeiger.get(e.pointerId);
+  zeiger.delete(e.pointerId);
+  if (zeiger.size === 1) modus = 'pan';
+  if (zeiger.size === 0) {
+    if (modus !== 'pinch' && bewegt < 10) {   // Doppeltippen/-klick: Einpassen <-> 100 %
+      const jetzt = performance.now();
+      if (jetzt - letzterTipp.t < 320 && Math.hypot(p.x - letzterTipp.x, p.y - letzterTipp.y) < 30) {
+        if (av.fit) zoomUm(p.x, p.y, 1 / devicePixelRatio); else einpassen();
+        letzterTipp.t = 0;
+      } else letzterTipp = { t: jetzt, x: p.x, y: p.y };
+    }
+    modus = null;
+  }
+};
+viewer.addEventListener('pointerup', loslassen);
+viewer.addEventListener('pointercancel', loslassen);
+viewer.addEventListener('wheel', e => {
+  if (!st.geladen) return;
+  e.preventDefault();
+  const p = pos(e);
+  zoomUm(p.x, p.y, av.z * Math.pow(1.0015, -e.deltaY));
+}, { passive: false });
+
+// ---------- Sichern / Teilen ----------
+function exportVerwerfen() { st.export = null; $('teilen').classList.remove('an'); }
+
+$('b-sichern').onclick = async () => {
+  if (!st.geladen || st.laeuft) return;
+  $('b-sichern').disabled = true;
+  status('Datei wird erstellt …');
+  try {
+    const typ = st.format;
+    const blob = await new Promise((ok, fehler) =>
+      cvN.toBlob(b => (b ? ok(b) : fehler(new Error('Export fehlgeschlagen'))), typ, 0.95));
+    const endung = typ === 'image/png' ? 'png' : 'jpg';
+    const name = `${st.name}_${st.ki ? `KI_${st.faktor}x` : 'bearbeitet'}.${endung}`;
+    st.export = new File([blob], name, { type: typ });
+    const teilbar = MOBIL && !!(navigator.canShare && navigator.canShare({ files: [st.export] }));
+    $('b-teilen').hidden = !teilbar;
+    $('b-download').classList.toggle('primaer', !teilbar);
+    $('teilen').classList.add('an');
+    status(`${name} ist bereit (${cvN.width}×${cvN.height} px, ${mp(blob.size)} MB). ${teilbar ? '„In Fotos sichern“ tippen, dann „Bild sichern“ wählen.' : '„Herunterladen“ klicken.'}`);
+  } catch (e) {
+    status('Fehler beim Sichern: ' + e.message, true);
+  } finally {
+    $('b-sichern').disabled = false;
+  }
+};
+$('b-teilen').onclick = async () => {
+  if (!st.export) return;
+  try { await navigator.share({ files: [st.export] }); }
+  catch (e) { if (e.name !== 'AbortError') status('Teilen nicht möglich: ' + e.message + ' – nutze „Herunterladen“.', true); }
+};
+$('b-download').onclick = () => {
+  if (!st.export) return;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(st.export); a.download = st.export.name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+};
+
+// ---------- Start ----------
+bedienbar();
+(async () => {
+  let gpu = false;
+  try { gpu = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch { /* nein */ }
+  if (!gpu) st.gpu = false;
+  geraetAnzeigen(gpu);
+})();
+try { navigator.storage?.persist?.(); } catch { /* egal */ }
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js').catch(() => { /* egal */ });
+  // Erstbesuch: sobald der Service-Worker die Seite übernimmt, einmal neu laden –
+  // dann ist die Seite „cross-origin isolated“ und die CPU-Rechnung nutzt mehrere Kerne.
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    let schon = false;
+    try { schon = sessionStorage.getItem('bs_neu') === '1'; sessionStorage.setItem('bs_neu', '1'); } catch { schon = true; }
+    if (!self.crossOriginIsolated && !st.geladen && !schon) location.reload();
+  });
+}
+window.addEventListener('unhandledrejection', e => status('Fehler: ' + (e.reason?.message || e.reason), true));
+window.__bs = { st, bildLaden, kiStarten, basisNeu, av, sitzungen };   // für automatische Tests
