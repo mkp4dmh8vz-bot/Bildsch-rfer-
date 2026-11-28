@@ -21,14 +21,14 @@ let absturzHinweis = '';
   if (p) {
     lsSet('phase', '');
     if (p.startsWith('gesicht')) {
-      const n = +lsGet('gesicht_abstuerze', '0') + 1;
-      lsSet('gesicht_abstuerze', String(n));
-      if (n >= 2) { lsSet('gesichter', '0'); absturzHinweis = 'Gesichtsrestaurierung wurde ausgeschaltet.'; }
-      else { lsSet('gesicht_cpu', '1'); absturzHinweis = 'Die Gesichts-KI rechnet jetzt auf der CPU (langsamer, aber sparsamer).'; }
+      // CPU wäre hier keine Hilfe (dort läge alles im Speicher der Webseite) -> Gesichter abschalten
+      lsSet('gesicht_abstuerze', String(+lsGet('gesicht_abstuerze', '0') + 1));
+      lsSet('gesichter', '0');
+      absturzHinweis = 'Die Gesichtsrestaurierung wurde ausgeschaltet – das Hochskalieren funktioniert weiter.';
     } else {
       const s = Math.min(2, +lsGet('sparstufe', '0') + 1);
       lsSet('sparstufe', String(s));
-      absturzHinweis = s >= 2 ? 'Sparmodus Stufe 2: kleinste Kacheln, KI auf der CPU, Ergebnis max. 8 Megapixel.'
+      absturzHinweis = s >= 2 ? 'Sparmodus Stufe 2: kleinste Kacheln, Hochskalieren auf der CPU (langsamer), Ergebnis max. 8 Megapixel.'
         : 'Sparmodus Stufe 1: kleinere Kacheln, Ergebnis max. 8 Megapixel.';
     }
     absturzHinweis = `Der letzte Durchlauf ist ${PHASEN[p] || 'unterwegs'} abgestürzt (vermutlich zu wenig Speicher). ` + absturzHinweis;
@@ -293,7 +293,7 @@ async function sitzung(key, fortschritt = () => {}, nurCpu = key === 'erkennung'
   await pause();
   const opt = { graphOptimizationLevel: 'all', extra: { session: { disable_quant_qdq: '1' } } };
   if (MODELLE[key].kachel) opt.freeDimensionOverrides = { h: T, w: T };
-  if (SPAR >= 2 || (key === 'gesicht' && lsGet('gesicht_cpu', '0') === '1')) nurCpu = true;
+  if (SPAR >= 2 && MODELLE[key].kachel) nurCpu = true;   // Sparstufe 2: Hochskalieren auf der CPU
   let s = null, gpu = false;
   if (!nurCpu && st.gpu !== false && navigator.gpu) {
     try {   // ORT kopiert die Bytes selbst – keine eigene Kopie nötig
