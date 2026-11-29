@@ -723,8 +723,12 @@ async function kiStarten() {
             liste.push(await gesichtRestaurieren(st.quelle, gefunden[i], nurCpu, meldung));
           } catch (e) {
             if (e instanceof Abbruch || nurCpu) throw e;
-            console.warn('Gesichts-KI auf dem Grafikchip fehlgeschlagen, nehme CPU:', e);
+            console.warn('Gesichts-KI auf dem Grafikchip fehlgeschlagen:', e);
             log('Gesichts-KI Grafikchip-Fehler: ' + String(e.message || e).slice(0, 140));
+            if (IOS) {   // iPhone: KEIN Ausweichen auf die CPU (dort läge alles im Webseiten-Speicher) – Gesichter überspringen
+              status('Gesichtsrestaurierung auf diesem Gerät gerade nicht möglich – es wird nur hochskaliert …', true);
+              break;
+            }
             status('Grafikchip-Fehler – Gesichts-KI wechselt auf CPU …');
             nurCpu = true;
             liste.push(await gesichtRestaurieren(st.quelle, gefunden[i], nurCpu, meldung));
