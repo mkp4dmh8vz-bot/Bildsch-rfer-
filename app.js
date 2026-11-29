@@ -28,7 +28,7 @@ const PHASEN = { foto: 'beim Öffnen des Fotos', 'sr-laden': 'beim Laden des KI-
   anzeige: 'beim Anzeigen des Ergebnisses', 'gesicht-laden': 'beim Laden der Gesichts-KI', gesicht: 'bei der Gesichtsrestaurierung' };
 let absturzHinweis = '';
 // Neue App-Version: Notbremsen der alten Version zurücksetzen (die Ursache kann behoben sein)
-const APP_VERSION = '2.5';
+const APP_VERSION = '2.6';
 if (lsGet('version', '') !== APP_VERSION) {
   lsSet('version', APP_VERSION);
   if (lsGet('gesicht_abstuerze', '0') !== '0') lsSet('gesichter', '1');
@@ -81,6 +81,8 @@ const MODELL_CACHE = 'bildschaerfer-modelle-v3';
 // Gemessen (300 Zwischenergebnisse, gleichzeitig ~9 MB): Standard +54 MB, 'lazyRelease' +545 MB, 'simple' +1269 MB.
 // 'lazyRelease' (bis v2.4 auf dem iPhone) sammelte also alle Zwischenergebnisse eines Laufs an -> Absturz bei GFPGAN.
 const GPU_EP = 'webgpu';
+// Gesichts-KI-Teile: jedes Teil ist ein eigener kurzer Lauf – 'lazyRelease' gibt danach alles frei
+const GESICHT_EP = IOS || SPAR ? { name: 'webgpu', storageBufferCacheMode: 'lazyRelease' } : 'webgpu';
 const teile = (name, n) => Array.from({ length: n }, (_, i) => `modelle/${name}.onnx.teil${i}`);
 const MODELLE = {
   foto: { teile: teile('foto', 2), bytes: 33_813_527, gross: true, kachel: true,
@@ -90,8 +92,20 @@ const MODELLE = {
   grafik: { teile: ['modelle/grafik.onnx'], bytes: 9_046_507, gross: true, kachel: true,
     info: 'Real-ESRGAN anime 6B · für Zeichnungen, Grafiken, Comics (ohne Gesichtsrestaurierung)' },
   erkennung: { teile: ['modelle/erkennung.onnx'], bytes: 1_737_359, gross: false, kachel: false },
-  gesicht: { teile: teile('gesicht', 5), bytes: 72906951, gross: true, kachel: false },
 };
+// Gesichts-KI (GFPGAN) in 8 Teilmodellen: werden nacheinander geladen und gerechnet, Zwischenergebnisse
+// bleiben als Grafikpuffer. So entsteht nie der Speicherberg des Gesamtmodells (gemessen: Laden +800 MB Webseite).
+const GESICHT_TEILE = [
+  { datei: 'modelle/gesicht_teil0.onnx', bytes: 36893, ein: ["input"], aus: ["/m/conv_body_down.0/Add_output_0"] },
+  { datei: 'modelle/gesicht_teil1.onnx', bytes: 3116258, ein: ["/m/conv_body_down.0/Add_output_0"], aus: ["/m/conv_body_down.1/Add_output_0", "/m/conv_body_down.2/Add_output_0", "/m/conv_body_down.3/Add_output_0", "/m/conv_body_down.4/Add_output_0"] },
+  { datei: 'modelle/gesicht_teil2.onnx', bytes: 24090433, ein: ["/m/conv_body_down.4/Add_output_0"], aus: ["/m/Add_output_0", "/m/Reshape_1_output_0", "/m/conv_body_down.5/Add_output_0"] },
+  { datei: 'modelle/gesicht_teil3.onnx', bytes: 3626231, ein: ["/m/Add_output_0", "/m/conv_body_down.5/Add_output_0"], aus: ["/m/Add_1_output_0", "/m/condition_scale.0/condition_scale.0.2/Conv_output_0", "/m/condition_shift.0/condition_shift.0.2/Conv_output_0"] },
+  { datei: 'modelle/gesicht_teil4.onnx', bytes: 12400993, ein: ["/m/Add_1_output_0", "/m/conv_body_down.1/Add_output_0", "/m/conv_body_down.2/Add_output_0", "/m/conv_body_down.3/Add_output_0", "/m/conv_body_down.4/Add_output_0"], aus: ["/m/Add_5_output_0", "/m/condition_scale.1/condition_scale.1.2/Conv_output_0", "/m/condition_scale.2/condition_scale.2.2/Conv_output_0", "/m/condition_scale.3/condition_scale.3.2/Conv_output_0", "/m/condition_scale.4/condition_scale.4.2/Conv_output_0", "/m/condition_shift.1/condition_shift.1.2/Conv_output_0", "/m/condition_shift.2/condition_shift.2.2/Conv_output_0", "/m/condition_shift.3/condition_shift.3.2/Conv_output_0", "/m/condition_shift.4/condition_shift.4.2/Conv_output_0"] },
+  { datei: 'modelle/gesicht_teil5.onnx', bytes: 11598607, ein: ["/m/Add_5_output_0", "/m/Reshape_1_output_0", "/m/condition_scale.0/condition_scale.0.2/Conv_output_0", "/m/condition_scale.1/condition_scale.1.2/Conv_output_0", "/m/condition_shift.0/condition_shift.0.2/Conv_output_0", "/m/condition_shift.1/condition_shift.1.2/Conv_output_0", "/m/conv_body_down.0/Add_output_0"], aus: ["/m/condition_scale.5/condition_scale.5.2/Conv_output_0", "/m/condition_scale.6/condition_scale.6.2/Conv_output_0", "/m/condition_shift.5/condition_shift.5.2/Conv_output_0", "/m/condition_shift.6/condition_shift.6.2/Conv_output_0", "/m/stylegan_decoder/Add_1_output_0", "/m/stylegan_decoder/Split_1_output_0", "/m/stylegan_decoder/to_rgbs.0/Add_1_output_0"] },
+  { datei: 'modelle/gesicht_teil6.onnx', bytes: 11106196, ein: ["/m/Reshape_1_output_0", "/m/condition_scale.2/condition_scale.2.2/Conv_output_0", "/m/condition_scale.3/condition_scale.3.2/Conv_output_0", "/m/condition_shift.2/condition_shift.2.2/Conv_output_0", "/m/condition_shift.3/condition_shift.3.2/Conv_output_0", "/m/stylegan_decoder/Add_1_output_0", "/m/stylegan_decoder/Split_1_output_0", "/m/stylegan_decoder/to_rgbs.0/Add_1_output_0"], aus: ["/m/stylegan_decoder/Add_3_output_0", "/m/stylegan_decoder/Split_3_output_0", "/m/stylegan_decoder/to_rgbs.2/Add_1_output_0"] },
+  { datei: 'modelle/gesicht_teil7.onnx', bytes: 6936283, ein: ["/m/Reshape_1_output_0", "/m/condition_scale.4/condition_scale.4.2/Conv_output_0", "/m/condition_scale.5/condition_scale.5.2/Conv_output_0", "/m/condition_scale.6/condition_scale.6.2/Conv_output_0", "/m/condition_shift.4/condition_shift.4.2/Conv_output_0", "/m/condition_shift.5/condition_shift.5.2/Conv_output_0", "/m/condition_shift.6/condition_shift.6.2/Conv_output_0", "/m/stylegan_decoder/Add_3_output_0", "/m/stylegan_decoder/Split_3_output_0", "/m/stylegan_decoder/to_rgbs.2/Add_1_output_0"], aus: ["output"] },
+];
+GESICHT_TEILE.forEach((t, k) => { MODELLE['gesicht' + k] = { teile: [t.datei], bytes: t.bytes, gross: false, kachel: false, gesichtsteil: true }; });
 // FFHQ-Schablone (5 Punkte: Augen, Nase, Mundwinkel) für 512×512 – wie facexlib/GFPGAN
 const VORLAGE = [[192.98138, 239.94708], [318.90277, 240.1936], [256.63416, 314.01935],
   [201.26117, 371.41043], [313.08905, 371.15118]];
@@ -374,23 +388,28 @@ async function sitzung(key, fortschritt = () => {}, nurCpu = key === 'erkennung'
   // int8-Gewichte beim Laden auf float32 entpacken (auf dem iPhone bewährt). iPhone/iPad: keine
   // CPU-Speicherreserve (Arena) – freigegebener Speicher steht so dem nächsten Modell wieder zur Verfügung.
   const entpacken = { graphOptimizationLevel: 'all', enableCpuMemArena: !IOS, extra: { session: { disable_quant_qdq: '1' } } };
-  const optGpu = entpacken;
+  // Gesichts-KI-Teile: int8-Gewichte NICHT aufblähen (Grafikspeicher beim Laden 122 statt 406 MB, gemessen);
+  // Ausgaben bleiben als Grafikpuffer für das nächste Teil (kein Umweg über die Webseite)
+  const istTeil = !!MODELLE[key].gesichtsteil;
+  const teilOpt = { graphOptimizationLevel: 'all', enableCpuMemArena: !IOS };
+  const optGpu = istTeil ? { ...teilOpt, preferredOutputLocation: 'gpu-buffer' } : entpacken;
+  const optCpu = istTeil ? teilOpt : entpacken;
   const fix = MODELLE[key].kachel ? { freeDimensionOverrides: { h: T, w: T } } : {};
   if (SPAR >= 2 && MODELLE[key].kachel) nurCpu = true;   // Sparstufe 2: Hochskalieren auf der CPU
   let s = null, gpu = false;
   const t0 = performance.now();
   if (!nurCpu && st.gpu !== false && navigator.gpu) {
     try {   // ORT kopiert die Bytes selbst – keine eigene Kopie nötig
-      s = await ort.InferenceSession.create(bytes, { ...optGpu, ...fix, executionProviders: [GPU_EP] });
+      s = await ort.InferenceSession.create(bytes, { ...optGpu, ...fix, executionProviders: [istTeil ? GESICHT_EP : GPU_EP] });
       gpu = true;
     } catch (e) {
       console.warn('WebGPU nicht nutzbar, nehme CPU:', e);
       log(`Grafikchip-Sitzung ${key} fehlgeschlagen: ${String(e.message || e).slice(0, 140)}`);
     }
   }
-  if (!s) s = await ort.InferenceSession.create(bytes, { ...entpacken, ...fix, executionProviders: ['wasm'] });
+  if (!s) s = await ort.InferenceSession.create(bytes, { ...optCpu, ...fix, executionProviders: ['wasm'] });
   bytes = null;
-  log(`Modell ${key} geladen: ${gpu ? 'Grafikchip' : 'CPU'}, ${Math.round(performance.now() - t0)} ms`);
+  if (!istTeil) log(`Modell ${key} geladen: ${gpu ? 'Grafikchip' : 'CPU'}, ${Math.round(performance.now() - t0)} ms`);
   if (MODELLE[key].kachel) { st.gpu = gpu; geraetAnzeigen(gpu); }
   return (sitzungen[key] = { s, geraet: gpu ? 'Grafikchip' : 'CPU' });
 }
@@ -521,7 +540,42 @@ function aehnlichkeit(p, q) {   // kleinste Quadrate: q ≈ [[a,-b],[b,a]]·p + 
   return { a, b, tx: qmx - (a * pmx - b * pmy), ty: qmy - (b * pmx + a * pmy) };
 }
 
-async function gesichtRestaurieren(quelle, f, sitz) {
+// Alle 8 Teile der Gesichts-KI laden (nacheinander – die Webseite trägt immer nur ein Teil gleichzeitig)
+async function gesichtSitzungen(fortschritt, nurCpu = false) {
+  const gesamt = GESICHT_TEILE.reduce((s, t) => s + t.bytes, 0);
+  let schon = 0; const teile = [];
+  for (let k = 0; k < GESICHT_TEILE.length; k++) {
+    const sz = await sitzung('gesicht' + k, a => fortschritt(schon + a, gesamt), nurCpu);
+    schon += GESICHT_TEILE[k].bytes;
+    teile.push({ s: sz.s, ein: GESICHT_TEILE[k].ein, aus: GESICHT_TEILE[k].aus });
+    await pause();
+  }
+  return { teile, geraet: sitzungen.gesicht0.geraet };
+}
+async function gesichtSitzungenFreigeben() {
+  for (let k = 0; k < GESICHT_TEILE.length; k++) await sitzungFreigeben('gesicht' + k);
+}
+
+// Ein Gesicht durch alle Teile rechnen; Zwischenergebnisse werden freigegeben, sobald sie verbraucht sind
+async function gfpganLauf(gfp, eingabe) {
+  const letzte = {};
+  gfp.teile.forEach((t, k) => t.ein.forEach(n => { letzte[n] = k; }));
+  const werte = { input: new ort.Tensor('float32', eingabe, [1, 3, 512, 512]) };
+  try {
+    for (let k = 0; k < gfp.teile.length; k++) {
+      const t = gfp.teile[k], feeds = {};
+      for (const n of t.ein) feeds[n] = werte[n];
+      const res = await t.s.run(feeds);
+      for (const n of t.aus) werte[n] = res[n];
+      for (const n of t.ein) if (letzte[n] === k && n !== 'input') { werte[n].dispose?.(); delete werte[n]; }
+    }
+    return await werte.output.getData();   // vom Grafikchip holen (Kopie)
+  } finally {
+    for (const [n, t] of Object.entries(werte)) if (n !== 'input') t.dispose?.();
+  }
+}
+
+async function gesichtRestaurieren(quelle, f, gfp) {
   const M = aehnlichkeit(f.lm, VORLAGE);
   const c = neuCanvas(512, 512), x = ctx2d(c);
   x.fillStyle = 'rgb(135,133,132)'; x.fillRect(0, 0, 512, 512);   // Rand wie facexlib
@@ -531,8 +585,8 @@ async function gesichtRestaurieren(quelle, f, sitz) {
   x.setTransform(1, 0, 0, 1, 0, 0);
   const px = x.getImageData(0, 0, 512, 512).data, n = 512 * 512, inp = new Float32Array(3 * n);
   for (let i = 0, j = 0; i < n; i++, j += 4) { inp[i] = px[j] / 255; inp[n + i] = px[j + 1] / 255; inp[2 * n + i] = px[j + 2] / 255; }
-  const r = await sitz.s.run({ input: new ort.Tensor('float32', inp, [1, 3, 512, 512]) });
-  const d = r.output.data, bild = x.createImageData(512, 512), b = bild.data, m = maske512();
+  const d = await gfpganLauf(gfp, inp);
+  const bild = x.createImageData(512, 512), b = bild.data, m = maske512();
   for (let i = 0, j = 0; i < n; i++, j += 4) {
     let R = d[i] * 255, G = d[n + i] * 255, B = d[2 * n + i] * 255;
     if (st.entsaettigt) {   // Helligkeit von der KI, Farbton vom Original (Schwarzweiß/Sepia bleibt erhalten)
@@ -543,7 +597,6 @@ async function gesichtRestaurieren(quelle, f, sitz) {
     }
     b[j] = R; b[j + 1] = G; b[j + 2] = B; b[j + 3] = m[i];
   }
-  r.output.dispose?.();
   x.putImageData(bild, 0, 0);
   const D = M.a * M.a + M.b * M.b;   // Umkehrabbildung Gesicht -> Quelle (Canvas-Matrix a,b,c,d,e,f)
   const G = [M.a / D, -M.b / D, M.b / D, M.a / D, -(M.a * M.tx + M.b * M.ty) / D, (M.b * M.tx - M.a * M.ty) / D];
@@ -606,9 +659,10 @@ async function kiStarten() {
       log(`Gesichtserkennung: ${gefunden.length} gefunden`);
       if (IOS || SPAR) await sitzungFreigeben('erkennung');   // ca. 100 MB sofort wieder frei
       if (gefunden.length) {
-        let gfp = await sitzung('gesicht', laden('Gesichts-KI'));
+        const tg = performance.now();
+        let gfp = await gesichtSitzungen(laden('Gesichts-KI'));
         phase('gesicht');
-        log(`Gesichts-KI bereit (${gfp.geraet})`);
+        log(`Gesichts-KI bereit (${gfp.geraet}, ${gfp.teile.length} Teile, ${Math.round(performance.now() - tg)} ms)`);
         balken.max = gefunden.length; balken.value = 0;
         const liste = [];
         for (let i = 0; i < gefunden.length; i++) {
@@ -619,8 +673,10 @@ async function kiStarten() {
           } catch (e) {
             if (gfp.geraet === 'CPU') throw e;
             console.warn('Gesichts-KI auf dem Grafikchip fehlgeschlagen, nehme CPU:', e);
+            log('Gesichts-KI Grafikchip-Fehler: ' + String(e.message || e).slice(0, 140));
             status('Grafikchip-Speicher knapp – Gesichts-KI wechselt auf CPU …');
-            gfp = await sitzung('gesicht', laden('Gesichts-KI'), true);
+            await gesichtSitzungenFreigeben();
+            gfp = await gesichtSitzungen(laden('Gesichts-KI'), true);
             liste.push(await gesichtRestaurieren(st.quelle, gefunden[i], gfp));
           }
           balken.value = i + 1;
@@ -1008,6 +1064,9 @@ $('b-spar').onclick = () => {
   lsSet('gesichter', '1');
   location.reload();
 };
+try {   // altes Gesamtmodell der Gesichts-KI (bis v2.5) aus dem Speicher löschen
+  caches.open(MODELL_CACHE).then(c => { for (let i = 0; i < 5; i++) c.delete(`modelle/gesicht.onnx.teil${i}`); }).catch(() => {});
+} catch { /* egal */ }
 try {   // Modelle älterer App-Versionen aus dem Speicher löschen
   caches.keys().then(ks => ks.filter(k => k.startsWith('bildschaerfer-modelle-') && k !== MODELL_CACHE)
     .forEach(k => caches.delete(k))).catch(() => {});

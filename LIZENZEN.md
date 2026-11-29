@@ -7,7 +7,7 @@ Die KI-Modelle und die Laufzeitbibliothek stammen aus diesen Projekten
 | Komponente | Datei(en) | Lizenz | Quelle |
 |---|---|---|---|
 | Real-ESRGAN x4plus, general v3, anime 6B (Hochskalierung) | `modelle/foto.onnx.*`, `schnell.onnx`, `grafik.onnx` | BSD-3-Clause, © 2021 Xintao Wang | https://github.com/xinntao/Real-ESRGAN |
-| GFPGAN v1.4 (Gesichtsrestaurierung) | `modelle/gesicht.onnx.*` | Apache License 2.0, © 2021 THL A29 Limited (Tencent) | https://github.com/TencentARC/GFPGAN |
+| GFPGAN v1.4 (Gesichtsrestaurierung) | `modelle/gesicht_teil0…7.onnx` | Apache License 2.0, © 2021 THL A29 Limited (Tencent) | https://github.com/TencentARC/GFPGAN |
 | RetinaFace MobileNet-0.25 (Gesichtserkennung, Gewichte über facexlib) | `modelle/erkennung.onnx` | MIT, © 2019 biubug6 / © 2020 Xintao Wang | https://github.com/biubug6/Pytorch_Retinaface, https://github.com/xinntao/facexlib |
 | ONNX Runtime Web 1.30.0 | `ort/` | MIT, © Microsoft Corporation | https://github.com/microsoft/onnxruntime |
 
@@ -19,4 +19,6 @@ Die Original-Gewichte (PyTorch) wurden ins ONNX-Format umgewandelt, damit sie im
   Abweichung zum Original ca. 45–50 dB PSNR;
   feste statt zufälliger Rauschmuster (`randomize_noise=False`); Ein-/Ausgabe auf den Wertebereich 0…1 umgerechnet.
 - RetinaFace: Farbumrechnung (RGB → BGR, Mittelwertabzug) in den Graph übernommen.
+- GFPGAN ist in 8 Teilmodelle zerlegt, die nacheinander rechnen (gleiches Ergebnis, Abweichung < 0,00001) –
+  so passt die Gesichts-KI in den Speicher eines iPhones.
 - Große Dateien sind in Teile (≤ 18 MB) zerlegt; die App setzt sie beim Laden wieder zusammen.
