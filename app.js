@@ -28,7 +28,7 @@ const PHASEN = { foto: 'beim Öffnen des Fotos', 'sr-laden': 'beim Laden des KI-
   anzeige: 'beim Anzeigen des Ergebnisses', 'gesicht-laden': 'beim Laden der Gesichts-KI', gesicht: 'bei der Gesichtsrestaurierung' };
 let absturzHinweis = '';
 // Neue App-Version: Notbremsen der alten Version zurücksetzen (die Ursache kann behoben sein)
-const APP_VERSION = '2.4';
+const APP_VERSION = '2.5';
 if (lsGet('version', '') !== APP_VERSION) {
   lsSet('version', APP_VERSION);
   if (lsGet('gesicht_abstuerze', '0') !== '0') lsSet('gesichter', '1');
@@ -77,8 +77,10 @@ const T = SPAR >= 1 ? 96 : IOS ? 128 : 256;
 const RAND = 16, KACHEL = T - 2 * RAND;
 const S = 4;                                           // alle Hochskalierungsmodelle rechnen 4×
 const MODELL_CACHE = 'bildschaerfer-modelle-v3';
-// iPhone/Sparmodus: Grafikpuffer nach jedem Lauf freigeben statt zu horten ('disabled' ist in ORT 1.30 fehlerhaft)
-const GPU_EP = IOS || SPAR ? { name: 'webgpu', storageBufferCacheMode: 'lazyRelease' } : 'webgpu';
+// Grafikpuffer: ORT-Standard ('bucket') verwendet Puffer schon während eines Laufs wieder.
+// Gemessen (300 Zwischenergebnisse, gleichzeitig ~9 MB): Standard +54 MB, 'lazyRelease' +545 MB, 'simple' +1269 MB.
+// 'lazyRelease' (bis v2.4 auf dem iPhone) sammelte also alle Zwischenergebnisse eines Laufs an -> Absturz bei GFPGAN.
+const GPU_EP = 'webgpu';
 const teile = (name, n) => Array.from({ length: n }, (_, i) => `modelle/${name}.onnx.teil${i}`);
 const MODELLE = {
   foto: { teile: teile('foto', 2), bytes: 33_813_527, gross: true, kachel: true,
