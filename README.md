@@ -20,6 +20,8 @@ Fotos werden **nicht hochgeladen**: Die KI rechnet lokal auf dem Gerät (Grafikc
 - Die KI ergänzt **plausible** Details (z. B. Augen, Haut, Haare) – sie stellt verlorene Information nicht exakt wieder her.
   Für Beweis- oder Messbilder ungeeignet.
 - Beim ersten Start werden die KI-Modelle geladen (Foto 34 MB, Gesichter 73 MB) und danach im Browser gespeichert.
+- Rechenzeit: Das Modell „Foto“ braucht pro Megapixel Ausgangsfoto rund 36 Billionen Rechenschritte (4×).
+  Auf einem MacBook/iPhone dauert ein großes Foto daher einige Minuten; „Schnell“ ist etwa 15× schneller.
 
 ## Technik
 Statische Seite (GitHub Pages), [ONNX Runtime Web](https://onnxruntime.ai/) mit WebGPU-Backend,

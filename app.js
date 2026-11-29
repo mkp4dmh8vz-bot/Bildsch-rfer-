@@ -25,27 +25,35 @@ const logZeilen = () => { try { return JSON.parse(localStorage.getItem('bs_log')
 // iOS beendet Webseiten bei Speichermangel hart (Seite lädt neu). Vor jedem schweren Schritt wird die
 // Phase gespeichert; steht beim Start noch eine Phase da, ist der letzte Lauf abgestürzt -> Sparmodus.
 const PHASEN = { foto: 'beim Öffnen des Fotos', 'sr-laden': 'beim Laden des KI-Modells', sr: 'beim Hochskalieren',
-  anzeige: 'beim Anzeigen des Ergebnisses', 'gesicht-laden': 'beim Laden der Gesichts-KI', gesicht: 'bei der Gesichtsrestaurierung' };
+  anzeige: 'beim Anzeigen des Ergebnisses', 'gesicht-laden': 'beim Laden der Gesichts-KI',
+  gesicht: 'bei der Gesichtsrestaurierung (Grafikchip)', 'gesicht-cpu': 'bei der Gesichtsrestaurierung (CPU)' };
+// „Spur“: der genaue Rechenschritt (z. B. Gesicht 1 · Teil 7) – wird laufend überschrieben, nach einem Absturz protokolliert
+const spur = text => lsSet('spur', text);
 let absturzHinweis = '';
 // Neue App-Version: Notbremsen der alten Version zurücksetzen (die Ursache kann behoben sein)
-const APP_VERSION = '2.6';
+const APP_VERSION = '2.7';
 if (lsGet('version', '') !== APP_VERSION) {
   lsSet('version', APP_VERSION);
   if (lsGet('gesicht_abstuerze', '0') !== '0') lsSet('gesichter', '1');
   for (const k of ['sparstufe', 'gesicht_cpu', 'gesicht_abstuerze', 'quelle_klein']) lsSet(k, '0');
-  lsSet('phase', '');
+  lsSet('phase', ''); lsSet('spur', '');
 }
 const ABSTURZ = lsGet('phase', '');
 {
   const p = ABSTURZ;
   if (p) {
     lsSet('phase', '');
-    log('ABSTURZ erkannt in Phase: ' + p);
+    log('ABSTURZ erkannt in Phase: ' + p + (lsGet('spur', '') ? ' · letzter Schritt: ' + lsGet('spur', '') : ''));
+    lsSet('spur', '');
     if (p === 'foto') {
       lsSet('quelle_klein', '1');
       absturzHinweis = 'Fotos werden ab jetzt beim Öffnen stärker verkleinert (max. 6 Megapixel).';
+    } else if (p === 'gesicht') {
+      // Gesichts-KI auf dem Grafikchip abgestürzt -> nächstes Mal auf der CPU (langsamer, andere Rechenwege)
+      lsSet('gesicht_abstuerze', String(+lsGet('gesicht_abstuerze', '0') + 1));
+      lsSet('gesicht_cpu', '1');
+      absturzHinweis = 'Die Gesichts-KI rechnet ab jetzt auf der CPU (langsamer, dafür ohne Grafikchip).';
     } else if (p.startsWith('gesicht')) {
-      // CPU wäre hier keine Hilfe (dort läge alles im Speicher der Webseite) -> Gesichter abschalten
       lsSet('gesicht_abstuerze', String(+lsGet('gesicht_abstuerze', '0') + 1));
       lsSet('gesichter', '0');
       absturzHinweis = 'Die Gesichtsrestaurierung wurde ausgeschaltet – das Hochskalieren funktioniert weiter.';
@@ -55,7 +63,7 @@ const ABSTURZ = lsGet('phase', '');
       absturzHinweis = s >= 2 ? 'Sparmodus Stufe 2: kleinste Kacheln, Hochskalieren auf der CPU (langsamer), Ergebnis max. 8 Megapixel.'
         : 'Sparmodus Stufe 1: kleinere Kacheln, Ergebnis max. 8 Megapixel.';
     }
-    absturzHinweis = `Der letzte Durchlauf ist ${PHASEN[p] || 'unterwegs'} abgestürzt (vermutlich zu wenig Speicher). ` + absturzHinweis;
+    absturzHinweis = `Der letzte Durchlauf ist ${PHASEN[p] || 'unterwegs'} abgestürzt. ` + absturzHinweis;
   }
 }
 const SPAR = +lsGet('sparstufe', '0');
@@ -80,9 +88,35 @@ const MODELL_CACHE = 'bildschaerfer-modelle-v3';
 // Grafikpuffer: ORT-Standard ('bucket') verwendet Puffer schon während eines Laufs wieder.
 // Gemessen (300 Zwischenergebnisse, gleichzeitig ~9 MB): Standard +54 MB, 'lazyRelease' +545 MB, 'simple' +1269 MB.
 // 'lazyRelease' (bis v2.4 auf dem iPhone) sammelte also alle Zwischenergebnisse eines Laufs an -> Absturz bei GFPGAN.
-const GPU_EP = 'webgpu';
+// iPhone/iPad: eigenes Grafikchip-Gerät OHNE Zusatzfunktionen (subgroups, shader-f16, timestamp-query) –
+// ONNX Runtime nimmt dann nur die einfachsten, verbreitetsten Rechenwege. Alle KI-Sitzungen teilen dieses Gerät,
+// und nach jedem Teil der Gesichts-KI wird gewartet, bis der Grafikchip fertig ist (nie mehrere Aufträge in der Schlange).
+const EIGENES_GERAET = IOS;
+let GERAET = null, gpuFehler = 0;
+async function gpuGeraet() {
+  if (GERAET) return GERAET;
+  const a = await navigator.gpu.requestAdapter();
+  if (!a) throw new Error('kein Grafikchip-Adapter');
+  const lim = {};   // dieselben Grenzen, die ONNX Runtime selbst anfordert
+  for (const k of ['maxBindGroups', 'maxComputeWorkgroupStorageSize', 'maxComputeWorkgroupsPerDimension',
+    'maxStorageBufferBindingSize', 'maxBufferSize', 'maxComputeInvocationsPerWorkgroup', 'maxComputeWorkgroupSizeX',
+    'maxComputeWorkgroupSizeY', 'maxComputeWorkgroupSizeZ', 'maxStorageBuffersPerShaderStage']) if (a.limits[k] !== undefined) lim[k] = a.limits[k];
+  const g = await a.requestDevice({ requiredFeatures: [], requiredLimits: lim });
+  g.lost.then(i => { log(`Grafikchip-Gerät verloren: ${i.reason || '?'} ${String(i.message || '').slice(0, 120)}`); if (GERAET === g) GERAET = null; });
+  g.addEventListener('uncapturederror', e => { if (gpuFehler++ < 3) log('Grafikchip meldet: ' + String(e.error?.message || e.error).slice(0, 160)); });
+  log('Eigenes Grafikchip-Gerät (ohne Zusatzfunktionen) angelegt');
+  return (GERAET = g);
+}
 // Gesichts-KI-Teile: jedes Teil ist ein eigener kurzer Lauf – 'lazyRelease' gibt danach alles frei
-const GESICHT_EP = IOS || SPAR ? { name: 'webgpu', storageBufferCacheMode: 'lazyRelease' } : 'webgpu';
+async function gpuEp(gesichtsteil) {
+  const ep = { name: 'webgpu' };
+  if (EIGENES_GERAET) ep.device = await gpuGeraet();
+  if (gesichtsteil && (IOS || SPAR)) ep.storageBufferCacheMode = 'lazyRelease';
+  // iPhone/iPad: Gesichts-KI im NCHW-Format – ohne Umsortieren der Daten für jede Faltung.
+  // Gemessen: Spitze Grafikspeicher 370 statt 530 MB, gleiches Ergebnis (etwas langsamer)
+  if (gesichtsteil && IOS) ep.preferredLayout = 'NCHW';
+  return ep;
+}
 const teile = (name, n) => Array.from({ length: n }, (_, i) => `modelle/${name}.onnx.teil${i}`);
 const MODELLE = {
   foto: { teile: teile('foto', 2), bytes: 33_813_527, gross: true, kachel: true,
@@ -93,48 +127,52 @@ const MODELLE = {
     info: 'Real-ESRGAN anime 6B · für Zeichnungen, Grafiken, Comics (ohne Gesichtsrestaurierung)' },
   erkennung: { teile: ['modelle/erkennung.onnx'], bytes: 1_737_359, gross: false, kachel: false },
 };
-// Gesichts-KI (GFPGAN) in 36 Teilmodellen (je höchstens ~128 MB Rechenspeicher), nacheinander gerechnet;
-// Zwischenergebnisse bleiben als Grafikpuffer. So entsteht nie der Speicherberg des Gesamtmodells
-// (gemessen: Laden +800 MB Webseite, Rechnen +1,3 GB Grafikspeicher).
+// Gesichts-KI (GFPGAN) als Kette: 33 Teilmodelle (je höchstens ~128 MB Rechenspeicher), nacheinander gerechnet;
+// Zwischenergebnisse bleiben als Grafikpuffer. So entsteht nie der Speicherberg des Gesamtmodells.
+// art 'linear': die große lineare Schicht (4096 -> 8192, 4-Bit) rechnet JavaScript selbst (kein Spezialbaustein,
+//   kein Zusatzspeicher); art 'alias': reine Umbenennung (Reshape ohne Formänderung) – keine Kopie.
 const GESICHT_TEILE = [
-  { datei: 'modelle/gesicht_teil0.onnx', bytes: 1299, ein: ["input"], aus: ["/m/LeakyRelu_output_0"] },
-  { datei: 'modelle/gesicht_teil1.onnx', bytes: 31145, ein: ["/m/LeakyRelu_output_0"], aus: ["/m/conv_body_down.0/LeakyRelu_1_output_0", "/m/conv_body_down.0/Resize_1_output_0"] },
-  { datei: 'modelle/gesicht_teil2.onnx', bytes: 38682290, ein: ["/m/conv_body_down.0/LeakyRelu_1_output_0", "/m/conv_body_down.0/Resize_1_output_0"], aus: ["/m/Add_3_output_0", "/m/Reshape_1_output_0", "/m/condition_scale.0/condition_scale.0.2/Conv_output_0", "/m/condition_scale.1/condition_scale.1.2/Conv_output_0", "/m/condition_scale.2/condition_scale.2.2/Conv_output_0", "/m/condition_shift.0/condition_shift.0.2/Conv_output_0", "/m/condition_shift.1/condition_shift.1.2/Conv_output_0", "/m/condition_shift.2/condition_shift.2.2/Conv_output_0", "/m/conv_body_down.0/Add_output_0", "/m/conv_body_down.1/Add_output_0", "/m/conv_body_down.2/Add_output_0", "/m/conv_body_up.3/LeakyRelu_output_0"] },
-  { datei: 'modelle/gesicht_teil3.onnx', bytes: 3958052, ein: ["/m/Add_3_output_0", "/m/conv_body_down.2/Add_output_0", "/m/conv_body_up.3/LeakyRelu_output_0"], aus: ["/m/condition_scale.3/condition_scale.3.2/Conv_output_0", "/m/condition_shift.3/condition_shift.3.2/Conv_output_0", "/m/conv_body_up.4/Add_output_0"] },
-  { datei: 'modelle/gesicht_teil4.onnx', bytes: 822993, ein: ["/m/conv_body_down.1/Add_output_0", "/m/conv_body_up.4/Add_output_0"], aus: ["/m/Add_5_output_0", "/m/condition_scale.4/condition_scale.4.2/Conv_output_0", "/m/condition_shift.4/condition_shift.4.2/Conv_output_0", "/m/conv_body_up.5/LeakyRelu_1_output_0"] },
-  { datei: 'modelle/gesicht_teil5.onnx', bytes: 9812, ein: ["/m/Add_5_output_0", "/m/conv_body_up.5/LeakyRelu_1_output_0"], aus: ["/m/conv_body_up.5/Add_output_0"] },
-  { datei: 'modelle/gesicht_teil6.onnx', bytes: 153365, ein: ["/m/conv_body_down.0/Add_output_0", "/m/conv_body_up.5/Add_output_0"], aus: ["/m/Add_6_output_0", "/m/condition_scale.5/condition_scale.5.2/Conv_output_0", "/m/condition_shift.5/condition_shift.5.2/Conv_output_0"] },
-  { datei: 'modelle/gesicht_teil7.onnx', bytes: 38742, ein: ["/m/Add_6_output_0"], aus: ["/m/conv_body_up.6/Resize_output_0"] },
-  { datei: 'modelle/gesicht_teil8.onnx', bytes: 19682, ein: ["/m/conv_body_up.6/Resize_output_0"], aus: ["/m/conv_body_up.6/LeakyRelu_1_output_0"] },
-  { datei: 'modelle/gesicht_teil9.onnx', bytes: 5032, ein: ["/m/Add_6_output_0"], aus: ["/m/conv_body_up.6/skip/Conv_output_0"] },
-  { datei: 'modelle/gesicht_teil10.onnx', bytes: 13785202, ein: ["/m/Reshape_1_output_0", "/m/condition_scale.0/condition_scale.0.2/Conv_output_0", "/m/condition_scale.1/condition_scale.1.2/Conv_output_0", "/m/condition_shift.0/condition_shift.0.2/Conv_output_0", "/m/condition_shift.1/condition_shift.1.2/Conv_output_0", "/m/conv_body_up.6/LeakyRelu_1_output_0", "/m/conv_body_up.6/skip/Conv_output_0"], aus: ["/m/condition_scale.6/condition_scale.6.2/Conv_output_0", "/m/condition_shift.6/condition_shift.6.2/Conv_output_0", "/m/stylegan_decoder/style_convs.3/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.0/Add_1_output_0"] },
-  { datei: 'modelle/gesicht_teil11.onnx', bytes: 11109381, ein: ["/m/Reshape_1_output_0", "/m/condition_scale.2/condition_scale.2.2/Conv_output_0", "/m/condition_scale.3/condition_scale.3.2/Conv_output_0", "/m/condition_shift.2/condition_shift.2.2/Conv_output_0", "/m/condition_shift.3/condition_shift.3.2/Conv_output_0", "/m/stylegan_decoder/style_convs.3/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.0/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.7/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.2/Add_1_output_0"] },
-  { datei: 'modelle/gesicht_teil12.onnx', bytes: 1747430, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.7/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.2/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.8/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.3/Add_1_output_0"] },
-  { datei: 'modelle/gesicht_teil13.onnx', bytes: 750083, ein: ["/m/Reshape_1_output_0", "/m/condition_scale.4/condition_scale.4.2/Conv_output_0", "/m/condition_shift.4/condition_shift.4.2/Conv_output_0", "/m/stylegan_decoder/style_convs.8/activate/LeakyRelu_output_0"], aus: ["/m/stylegan_decoder/style_convs.9/activate/LeakyRelu_output_0"] },
-  { datei: 'modelle/gesicht_teil14.onnx', bytes: 576019, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.9/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.3/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.10/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.10/modulated_conv/Resize_output_0", "/m/stylegan_decoder/to_rgbs.4/Add_1_output_0"] },
-  { datei: 'modelle/gesicht_teil15.onnx', bytes: 1193, ein: ["/m/stylegan_decoder/style_convs.10/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.10/modulated_conv/Resize_output_0"], aus: ["/m/stylegan_decoder/style_convs.10/modulated_conv/Conv_output_0"] },
-  { datei: 'modelle/gesicht_teil16.onnx', bytes: 357504, ein: ["/m/Reshape_1_output_0", "/m/condition_scale.5/condition_scale.5.2/Conv_output_0", "/m/condition_shift.5/condition_shift.5.2/Conv_output_0", "/m/stylegan_decoder/style_convs.10/modulated_conv/Conv_output_0"], aus: ["/m/stylegan_decoder/style_convs.11/activate/LeakyRelu_output_0"] },
-  { datei: 'modelle/gesicht_teil17.onnx', bytes: 219256, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.11/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.4/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/to_rgbs.5/Add_1_output_0"] },
-  { datei: 'modelle/gesicht_teil18.onnx', bytes: 807, ein: ["/m/stylegan_decoder/style_convs.11/activate/LeakyRelu_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Resize_output_0"] },
-  { datei: 'modelle/gesicht_teil19.onnx', bytes: 736, ein: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Resize_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_3_output_0"] },
-  { datei: 'modelle/gesicht_teil20.onnx', bytes: 697, ein: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_3_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Conv_output_0"] },
-  { datei: 'modelle/gesicht_teil21.onnx', bytes: 730, ein: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Conv_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_4_output_0"] },
-  { datei: 'modelle/gesicht_teil22.onnx', bytes: 574, ein: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_4_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/Mul_output_0"] },
-  { datei: 'modelle/gesicht_teil23.onnx', bytes: 262729, ein: ["/m/stylegan_decoder/style_convs.12/Mul_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/Add_output_0"] },
-  { datei: 'modelle/gesicht_teil24.onnx', bytes: 702, ein: ["/m/stylegan_decoder/style_convs.12/Add_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/Add_1_output_0"] },
-  { datei: 'modelle/gesicht_teil25.onnx', bytes: 416, ein: ["/m/stylegan_decoder/style_convs.12/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/activate/LeakyRelu_output_0"] },
-  { datei: 'modelle/gesicht_teil26.onnx', bytes: 1119, ein: ["/m/condition_scale.6/condition_scale.6.2/Conv_output_0", "/m/condition_shift.6/condition_shift.6.2/Conv_output_0", "/m/stylegan_decoder/style_convs.12/activate/LeakyRelu_output_0"], aus: ["/m/stylegan_decoder/Add_6_output_0", "/m/stylegan_decoder/Split_6_output_0"] },
-  { datei: 'modelle/gesicht_teil27.onnx', bytes: 408, ein: ["/m/stylegan_decoder/Add_6_output_0", "/m/stylegan_decoder/Split_6_output_0"], aus: ["/m/stylegan_decoder/Concat_6_output_0"] },
-  { datei: 'modelle/gesicht_teil28.onnx', bytes: 76787, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/Concat_6_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_3_output_0"] },
-  { datei: 'modelle/gesicht_teil29.onnx', bytes: 695, ein: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_3_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Conv_output_0"] },
-  { datei: 'modelle/gesicht_teil30.onnx', bytes: 730, ein: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Conv_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_4_output_0"] },
-  { datei: 'modelle/gesicht_teil31.onnx', bytes: 574, ein: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_4_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/Mul_output_0"] },
-  { datei: 'modelle/gesicht_teil32.onnx', bytes: 262729, ein: ["/m/stylegan_decoder/style_convs.13/Mul_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/Add_output_0"] },
-  { datei: 'modelle/gesicht_teil33.onnx', bytes: 702, ein: ["/m/stylegan_decoder/style_convs.13/Add_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/Add_1_output_0"] },
-  { datei: 'modelle/gesicht_teil34.onnx', bytes: 35666, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.13/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.6/modulated_conv/Reshape_output_0"] },
-  { datei: 'modelle/gesicht_teil35.onnx', bytes: 4550, ein: ["/m/stylegan_decoder/style_convs.13/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.5/Add_1_output_0", "/m/stylegan_decoder/to_rgbs.6/modulated_conv/Reshape_output_0"], aus: ["output"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil0.onnx', bytes: 1299, ein: ["input"], aus: ["/m/LeakyRelu_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil1.onnx', bytes: 31145, ein: ["/m/LeakyRelu_output_0"], aus: ["/m/conv_body_down.0/LeakyRelu_1_output_0", "/m/conv_body_down.0/Resize_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil2a.onnx', bytes: 17693665, ein: ["/m/conv_body_down.0/LeakyRelu_1_output_0", "/m/conv_body_down.0/Resize_1_output_0"], aus: ["/m/Add_3_output_0", "/m/Reshape_output_0", "/m/condition_scale.0/condition_scale.0.2/Conv_output_0", "/m/condition_scale.1/condition_scale.1.2/Conv_output_0", "/m/condition_scale.2/condition_scale.2.2/Conv_output_0", "/m/condition_shift.0/condition_shift.0.2/Conv_output_0", "/m/condition_shift.1/condition_shift.1.2/Conv_output_0", "/m/condition_shift.2/condition_shift.2.2/Conv_output_0", "/m/conv_body_down.0/Add_output_0", "/m/conv_body_down.1/Add_output_0", "/m/conv_body_down.2/Add_output_0", "/m/conv_body_up.3/LeakyRelu_output_0"] },
+  { art: 'linear', datei: 'modelle/gesicht_linear.bin', bytes: 21004288, ein: ["/m/Reshape_output_0"], aus: ["/m/Reshape_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil3.onnx', bytes: 3958052, ein: ["/m/Add_3_output_0", "/m/conv_body_down.2/Add_output_0", "/m/conv_body_up.3/LeakyRelu_output_0"], aus: ["/m/condition_scale.3/condition_scale.3.2/Conv_output_0", "/m/condition_shift.3/condition_shift.3.2/Conv_output_0", "/m/conv_body_up.4/Add_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil4.onnx', bytes: 822993, ein: ["/m/conv_body_down.1/Add_output_0", "/m/conv_body_up.4/Add_output_0"], aus: ["/m/Add_5_output_0", "/m/condition_scale.4/condition_scale.4.2/Conv_output_0", "/m/condition_shift.4/condition_shift.4.2/Conv_output_0", "/m/conv_body_up.5/LeakyRelu_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil5.onnx', bytes: 9812, ein: ["/m/Add_5_output_0", "/m/conv_body_up.5/LeakyRelu_1_output_0"], aus: ["/m/conv_body_up.5/Add_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil6.onnx', bytes: 153365, ein: ["/m/conv_body_down.0/Add_output_0", "/m/conv_body_up.5/Add_output_0"], aus: ["/m/Add_6_output_0", "/m/condition_scale.5/condition_scale.5.2/Conv_output_0", "/m/condition_shift.5/condition_shift.5.2/Conv_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil7.onnx', bytes: 38742, ein: ["/m/Add_6_output_0"], aus: ["/m/conv_body_up.6/Resize_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil8.onnx', bytes: 19682, ein: ["/m/conv_body_up.6/Resize_output_0"], aus: ["/m/conv_body_up.6/LeakyRelu_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil9.onnx', bytes: 5032, ein: ["/m/Add_6_output_0"], aus: ["/m/conv_body_up.6/skip/Conv_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil10.onnx', bytes: 13785202, ein: ["/m/Reshape_1_output_0", "/m/condition_scale.0/condition_scale.0.2/Conv_output_0", "/m/condition_scale.1/condition_scale.1.2/Conv_output_0", "/m/condition_shift.0/condition_shift.0.2/Conv_output_0", "/m/condition_shift.1/condition_shift.1.2/Conv_output_0", "/m/conv_body_up.6/LeakyRelu_1_output_0", "/m/conv_body_up.6/skip/Conv_output_0"], aus: ["/m/condition_scale.6/condition_scale.6.2/Conv_output_0", "/m/condition_shift.6/condition_shift.6.2/Conv_output_0", "/m/stylegan_decoder/style_convs.3/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.0/Add_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil11.onnx', bytes: 11109381, ein: ["/m/Reshape_1_output_0", "/m/condition_scale.2/condition_scale.2.2/Conv_output_0", "/m/condition_scale.3/condition_scale.3.2/Conv_output_0", "/m/condition_shift.2/condition_shift.2.2/Conv_output_0", "/m/condition_shift.3/condition_shift.3.2/Conv_output_0", "/m/stylegan_decoder/style_convs.3/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.0/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.7/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.2/Add_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil12.onnx', bytes: 1747430, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.7/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.2/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.8/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.3/Add_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil13.onnx', bytes: 750083, ein: ["/m/Reshape_1_output_0", "/m/condition_scale.4/condition_scale.4.2/Conv_output_0", "/m/condition_shift.4/condition_shift.4.2/Conv_output_0", "/m/stylegan_decoder/style_convs.8/activate/LeakyRelu_output_0"], aus: ["/m/stylegan_decoder/style_convs.9/activate/LeakyRelu_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil14.onnx', bytes: 576019, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.9/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.3/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.10/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.10/modulated_conv/Resize_output_0", "/m/stylegan_decoder/to_rgbs.4/Add_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil15.onnx', bytes: 1193, ein: ["/m/stylegan_decoder/style_convs.10/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.10/modulated_conv/Resize_output_0"], aus: ["/m/stylegan_decoder/style_convs.10/modulated_conv/Conv_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil16.onnx', bytes: 357504, ein: ["/m/Reshape_1_output_0", "/m/condition_scale.5/condition_scale.5.2/Conv_output_0", "/m/condition_shift.5/condition_shift.5.2/Conv_output_0", "/m/stylegan_decoder/style_convs.10/modulated_conv/Conv_output_0"], aus: ["/m/stylegan_decoder/style_convs.11/activate/LeakyRelu_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil17.onnx', bytes: 219256, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.11/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.4/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/to_rgbs.5/Add_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil18.onnx', bytes: 807, ein: ["/m/stylegan_decoder/style_convs.11/activate/LeakyRelu_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Resize_output_0"] },
+  { art: 'alias', ein: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Resize_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_3_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil20.onnx', bytes: 697, ein: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_3_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Conv_output_0"] },
+  { art: 'alias', ein: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Conv_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_4_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil22.onnx', bytes: 574, ein: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_4_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/Mul_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil23.onnx', bytes: 262729, ein: ["/m/stylegan_decoder/style_convs.12/Mul_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/Add_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil24.onnx', bytes: 702, ein: ["/m/stylegan_decoder/style_convs.12/Add_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/Add_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil25.onnx', bytes: 416, ein: ["/m/stylegan_decoder/style_convs.12/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/activate/LeakyRelu_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil26.onnx', bytes: 1119, ein: ["/m/condition_scale.6/condition_scale.6.2/Conv_output_0", "/m/condition_shift.6/condition_shift.6.2/Conv_output_0", "/m/stylegan_decoder/style_convs.12/activate/LeakyRelu_output_0"], aus: ["/m/stylegan_decoder/Add_6_output_0", "/m/stylegan_decoder/Split_6_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil27.onnx', bytes: 408, ein: ["/m/stylegan_decoder/Add_6_output_0", "/m/stylegan_decoder/Split_6_output_0"], aus: ["/m/stylegan_decoder/Concat_6_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil28.onnx', bytes: 76787, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/Concat_6_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_3_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil29.onnx', bytes: 695, ein: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_3_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Conv_output_0"] },
+  { art: 'alias', ein: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Conv_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_4_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil31.onnx', bytes: 574, ein: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_4_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/Mul_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil32.onnx', bytes: 262729, ein: ["/m/stylegan_decoder/style_convs.13/Mul_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/Add_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil33.onnx', bytes: 702, ein: ["/m/stylegan_decoder/style_convs.13/Add_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/Add_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil34.onnx', bytes: 35666, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.13/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.6/modulated_conv/Reshape_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil35.onnx', bytes: 4550, ein: ["/m/stylegan_decoder/style_convs.13/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.5/Add_1_output_0", "/m/stylegan_decoder/to_rgbs.6/modulated_conv/Reshape_output_0"], aus: ["output"] },
 ];
-GESICHT_TEILE.forEach((t, k) => { MODELLE['gesicht' + k] = { teile: [t.datei], bytes: t.bytes, gross: false, kachel: false, gesichtsteil: true }; });
+GESICHT_TEILE.forEach((t, k) => {
+  if (t.datei) MODELLE['gesicht' + k] = { teile: [t.datei], bytes: t.bytes, gross: false, kachel: false, gesichtsteil: true };
+});
 // FFHQ-Schablone (5 Punkte: Augen, Nase, Mundwinkel) für 512×512 – wie facexlib/GFPGAN
 const VORLAGE = [[192.98138, 239.94708], [318.90277, 240.1936], [256.63416, 314.01935],
   [201.26117, 371.41043], [313.08905, 371.15118]];
@@ -146,6 +184,7 @@ const neuCanvas = (w, h) => { const c = document.createElement('canvas'); c.widt
 const freigeben = c => { if (c) { c.width = 0; c.height = 0; } };
 const pause = () => new Promise(r => setTimeout(r, 0));
 const mp = n => (n / 1e6).toLocaleString('de-DE', { maximumFractionDigits: 1 });
+const dauerText = sek => sek < 90 ? `${Math.max(1, Math.ceil(sek))} s` : `${Math.round(sek / 60)} min`;
 const ctx2d = c => c.getContext('2d', { willReadFrequently: true });
 class Abbruch extends Error {}
 
@@ -429,11 +468,13 @@ async function sitzung(key, fortschritt = () => {}, nurCpu = key === 'erkennung'
   const t0 = performance.now();
   if (!nurCpu && st.gpu !== false && navigator.gpu) {
     try {   // ORT kopiert die Bytes selbst – keine eigene Kopie nötig
-      s = await ort.InferenceSession.create(bytes, { ...optGpu, ...fix, executionProviders: [istTeil ? GESICHT_EP : GPU_EP] });
+      s = await ort.InferenceSession.create(bytes, { ...optGpu, ...fix, executionProviders: [await gpuEp(istTeil)] });
       gpu = true;
     } catch (e) {
       console.warn('WebGPU nicht nutzbar, nehme CPU:', e);
       log(`Grafikchip-Sitzung ${key} fehlgeschlagen: ${String(e.message || e).slice(0, 140)}`);
+      // Gesichts-KI: kein stilles Mischen von Grafikchip und CPU – der Aufrufer entscheidet
+      if (istTeil) throw new Error('Gesichts-KI auf dem Grafikchip nicht nutzbar: ' + String(e.message || e).slice(0, 100));
     }
   }
   if (!s) s = await ort.InferenceSession.create(bytes, { ...optCpu, ...fix, executionProviders: ['wasm'] });
@@ -575,7 +616,7 @@ async function gesichtTeileBereitstellen(fortschritt) {
   try { cache = await caches.open(MODELL_CACHE); } catch { /* kein Cache */ }
   const fehlen = [];
   for (let k = 0; k < GESICHT_TEILE.length; k++) {
-    if (!cache || !(await cache.match(GESICHT_TEILE[k].datei))) fehlen.push(k);
+    if (GESICHT_TEILE[k].datei && (!cache || !(await cache.match(GESICHT_TEILE[k].datei)))) fehlen.push(k);
   }
   const gesamt = fehlen.reduce((s, k) => s + GESICHT_TEILE[k].bytes, 0);
   let schon = 0;
@@ -586,43 +627,96 @@ async function gesichtTeileBereitstellen(fortschritt) {
 }
 async function gesichtSitzungenFreigeben() {
   for (let k = 0; k < GESICHT_TEILE.length; k++) await sitzungFreigeben('gesicht' + k);
+  LINEAR = null;
 }
 
-// Ein Gesicht durch alle Teile rechnen – mit „gleitendem Fenster“: jedes Teil wird erst bei Bedarf
-// geöffnet und geschlossen, sobald seine Ergebnisse verbraucht sind. ORT gibt die Grafikpuffer einer
-// Sitzung erst beim Schließen frei; so sind nie mehr als 2–3 Teile gleichzeitig im Speicher.
-async function gfpganLauf(eingabe, nurCpu, meldung = () => {}) {
-  const letzte = {}, erzeuger = {};
-  GESICHT_TEILE.forEach((t, k) => { t.ein.forEach(n => { letzte[n] = k; }); t.aus.forEach(n => { erzeuger[n] = k; }); });
+// Große lineare Schicht (final_linear, 4096 -> 8192) in JavaScript: 4-Bit-Blöcke zu je 32 Werten,
+// Wert = (q - 8) · Skala, dazu der Bias. Gleiche Gewichte wie zuvor im Modell (Abweichung ~1e-6), ~30 ms.
+let LINEAR = null;
+async function linearGewichte(k) {
+  if (!LINEAR) {
+    const b = await modellBytes('gesicht' + k, () => {});
+    const nS = 8192 * 128;
+    LINEAR = { S: new Float32Array(b.buffer, 0, nS), bias: new Float32Array(b.buffer, nS * 4, 8192), B: new Uint8Array(b.buffer, nS * 4 + 8192 * 4) };
+  }
+  return LINEAR;
+}
+function linearRechnen(x, { S, bias, B }) {
+  const y = new Float32Array(8192);
+  for (let n = 0; n < 8192; n++) {
+    let acc = 0;
+    const sb = n * 128, bb = n * 2048;
+    for (let blk = 0; blk < 128; blk++) {
+      let s = 0;
+      const xo = blk * 32, bo = bb + blk * 16;
+      for (let j = 0; j < 16; j++) {
+        const v = B[bo + j];
+        s += x[xo + 2 * j] * ((v & 15) - 8) + x[xo + 2 * j + 1] * ((v >> 4) - 8);
+      }
+      acc += s * S[sb + blk];
+    }
+    y[n] = acc + bias[n];
+  }
+  return y;
+}
+
+// Ein Gesicht durch die Kette rechnen. iPhone/iPad/CPU: „gleitendes Fenster“ – jedes Teil wird erst bei Bedarf
+// geöffnet und geschlossen, sobald seine Ergebnisse verbraucht sind (ORT gibt die Grafikpuffer einer Sitzung
+// erst beim Schließen frei; so sind nie mehr als 2–3 Teile gleichzeitig im Speicher).
+// PC/Mac mit Grafikchip: Sitzungen bleiben für alle Gesichter offen (deutlich schneller).
+async function gfpganLauf(eingabe, nurCpu, meldung = () => {}, wer = 'Gesicht') {
+  const fenster = IOS || SPAR || nurCpu;
+  const letzte = {};
+  GESICHT_TEILE.forEach((t, k) => t.ein.forEach(n => { letzte[n] = k; }));
   const offen = new Array(GESICHT_TEILE.length).fill(0);
-  const werte = { input: new ort.Tensor('float32', eingabe, [1, 3, 512, 512]) };
+  const werte = { input: new ort.Tensor('float32', eingabe, [1, 3, 512, 512]) }, besitzer = { input: -1 };
+  const warten = EIGENES_GERAET && !nurCpu ? await gpuGeraet() : null;
+  const n = GESICHT_TEILE.length;
+  const verbraucht = async name => {   // letzter Verbrauch eines Zwischenwerts: freigeben, ggf. Sitzung schließen
+    werte[name].dispose?.(); delete werte[name];
+    const j = besitzer[name]; delete besitzer[name];
+    if (j >= 0 && --offen[j] === 0 && fenster) await sitzungFreigeben('gesicht' + j);
+  };
+  let ok = false;
   try {
-    for (let k = 0; k < GESICHT_TEILE.length; k++) {
+    for (let k = 0; k < n; k++) {
       if (st.abbruch) throw new Abbruch();
       const t = GESICHT_TEILE[k];
-      const sz = await sitzung('gesicht' + k, () => {}, nurCpu);
-      if (!nurCpu && sz.geraet === 'CPU') nurCpu = true;   // Grafikchip ging nicht -> Rest auf CPU
-      const feeds = {};
-      for (const n of t.ein) feeds[n] = werte[n];
-      const res = await sz.s.run(feeds);
-      for (const n of t.aus) { werte[n] = res[n]; offen[k]++; }
-      for (const n of t.ein) {
-        if (letzte[n] !== k || n === 'input') continue;
-        werte[n].dispose?.(); delete werte[n];
-        const j = erzeuger[n];
-        if (--offen[j] === 0) await sitzungFreigeben('gesicht' + j);
+      if (t.art === 'alias') {   // Umbenennen ohne Kopie (Form bleibt gleich)
+        const [e] = t.ein, [a] = t.aus;
+        werte[a] = werte[e]; besitzer[a] = besitzer[e]; delete werte[e]; delete besitzer[e];
+        continue;
       }
-      if (offen[k] === 0) await sitzungFreigeben('gesicht' + k);
-      meldung(k + 1, GESICHT_TEILE.length);
+      if (t.art === 'linear') {
+        spur(`${wer} · Schritt ${k + 1}/${n} (lineare Schicht)`);
+        const x = await werte[t.ein[0]].getData();
+        werte[t.aus[0]] = new ort.Tensor('float32', linearRechnen(x, await linearGewichte(k)), [1, 16, 512]);
+        besitzer[t.aus[0]] = -1;
+      } else {
+        spur(`${wer} · Schritt ${k + 1}/${n} laden`);
+        const sz = await sitzung('gesicht' + k, () => {}, nurCpu);
+        const feeds = {};
+        for (const name of t.ein) feeds[name] = werte[name];
+        spur(`${wer} · Schritt ${k + 1}/${n} rechnen`);
+        const res = await sz.s.run(feeds);
+        if (warten) await warten.queue.onSubmittedWorkDone();   // Grafikchip fertig, bevor es weitergeht
+        for (const name of t.aus) { werte[name] = res[name]; besitzer[name] = k; offen[k]++; }
+      }
+      for (const name of t.ein) if (letzte[name] === k && name !== 'input') await verbraucht(name);
+      if (t.art === 'onnx' && offen[k] === 0 && fenster) await sitzungFreigeben('gesicht' + k);
+      meldung(k + 1, n);
     }
-    return await werte.output.getData();   // vom Grafikchip holen (Kopie)
+    spur(`${wer} · Ergebnis holen`);
+    const d = await werte.output.getData();   // vom Grafikchip holen (Kopie)
+    ok = true;
+    return d;
   } finally {
-    for (const [n, t] of Object.entries(werte)) if (n !== 'input') t.dispose?.();
-    await gesichtSitzungenFreigeben();
+    for (const [name, t] of Object.entries(werte)) if (name !== 'input') t.dispose?.();
+    if (fenster || !ok) await gesichtSitzungenFreigeben();
   }
 }
 
-async function gesichtRestaurieren(quelle, f, nurCpu, meldung) {
+async function gesichtRestaurieren(quelle, f, nurCpu, meldung, wer) {
   const M = aehnlichkeit(f.lm, VORLAGE);
   const c = neuCanvas(512, 512), x = ctx2d(c);
   x.fillStyle = 'rgb(135,133,132)'; x.fillRect(0, 0, 512, 512);   // Rand wie facexlib
@@ -632,7 +726,7 @@ async function gesichtRestaurieren(quelle, f, nurCpu, meldung) {
   x.setTransform(1, 0, 0, 1, 0, 0);
   const px = x.getImageData(0, 0, 512, 512).data, n = 512 * 512, inp = new Float32Array(3 * n);
   for (let i = 0, j = 0; i < n; i++, j += 4) { inp[i] = px[j] / 255; inp[n + i] = px[j + 1] / 255; inp[2 * n + i] = px[j + 2] / 255; }
-  const d = await gfpganLauf(inp, nurCpu, meldung);
+  const d = await gfpganLauf(inp, nurCpu, meldung, wer);
   const bild = x.createImageData(512, 512), b = bild.data, m = maske512();
   for (let i = 0, j = 0; i < n; i++, j += 4) {
     let R = d[i] * 255, G = d[n + i] * 255, B = d[2 * n + i] * 255;
@@ -681,11 +775,15 @@ async function kiStarten() {
   const kacheln = eingaben.reduce((s, [a, b]) => s + Math.ceil(a / KACHEL) * Math.ceil(b / KACHEL), 0);
   const aufwand = kacheln * (T / 256) ** 2;   // in „großen Kacheln“ gerechnet, unabhängig von der Kachelgröße
   const grenze = st.gpu === false || SPAR >= 2 ? 60 : 400;
-  if (aufwand > grenze && !confirm(`Das sind ${kacheln} Rechenschritte und kann mehrere Minuten dauern.\nTipp: kleinere Vergrößerung oder Modell „Schnell“.\n\nTrotzdem starten?`)) return;
+  // gemessenes Tempo dieses Geräts (vom letzten Lauf mit gleichem Modell und gleicher Kachelgröße)
+  const tempo = +lsGet(`tempo_${st.modell}_${T}_${st.gpu === false || SPAR >= 2 ? 'CPU' : 'Grafikchip'}`, '0');
+  const schaetzung = tempo * kacheln / 1000;
+  const lang = tempo ? schaetzung > 240 : aufwand > grenze;
+  if (lang && !confirm(`Das sind ${kacheln} Rechenschritte${tempo ? ` – auf diesem Gerät ca. ${dauerText(schaetzung)} (ohne Gesichter)` : ' und kann mehrere Minuten dauern'}.\nTipp: kleinere Vergrößerung oder Modell „Schnell“.\n\nTrotzdem starten?`)) return;
   const mitGesichtern = $('cb-gesichter').checked && st.modell !== 'grafik';
 
   st.laeuft = true; st.abbruch = false; st.laufGemacht = true; bedienbar();
-  log(`Start: ${st.modell}, ${F}× (KI ${zielF}×, ${n} Durchg.), Gesichter ${mitGesichtern ? 'an' : 'aus'}, Kachel ${T}, ${kacheln} Kacheln, Foto ${w}×${h}`);
+  log(`Start: ${st.modell}, ${F}× (KI ${zielF}×, ${n} Durchg.), Gesichter ${mitGesichtern ? 'an' : 'aus'}, Kachel ${T}, ${kacheln} Kacheln, Foto ${w}×${h}${tempo ? `, geschätzt ${dauerText(schaetzung)}` : ''}`);
   $('lauf').classList.add('an');
   const balken = $('fortschritt');
   const laden = name => (a, b) => { balken.max = b; balken.value = a; status(`Lade ${name} (einmalig): ${mp(a)} von ${mp(b)} MB …`); };
@@ -702,66 +800,86 @@ async function kiStarten() {
     if (mitGesichtern) {
       phase('gesicht-laden');
       status('Suche Gesichter …');
+      spur('Gesichtserkennung');
       const gefunden = await gesichterFinden(st.quelle, await sitzung('erkennung'));
       log(`Gesichtserkennung: ${gefunden.length} gefunden`);
       if (IOS || SPAR) await sitzungFreigeben('erkennung');   // ca. 100 MB sofort wieder frei
       if (gefunden.length) {
         await gesichtTeileBereitstellen(laden('Gesichts-KI'));
-        phase('gesicht');
-        log(`Gesichts-KI bereit (${GESICHT_TEILE.length} Teile, gleitendes Fenster)`);
+        // Grafikchip, außer nach einem Absturz dort (dann CPU: langsamer, aber ohne Grafikchip-Rechenwege)
+        let nurCpu = lsGet('gesicht_cpu', '0') === '1' || st.gpu === false || SPAR >= 2;
+        phase(nurCpu ? 'gesicht-cpu' : 'gesicht');
+        log(`Gesichts-KI bereit (${GESICHT_TEILE.length} Schritte, ${nurCpu ? 'CPU' : 'Grafikchip'}${EIGENES_GERAET && !nurCpu ? ', eigenes Gerät, Warten je Teil' : ''})`);
         const liste = [];
-        let nurCpu = false;
         for (let i = 0; i < gefunden.length; i++) {
           if (st.abbruch) throw new Abbruch();
           const tg = performance.now();
+          const wer = `Gesicht ${i + 1}/${gefunden.length}${nurCpu ? ' (CPU)' : ''}`;
           const meldung = (k, n) => {
             balken.max = gefunden.length * n; balken.value = i * n + k;
-            if (k % 6 === 0 || k === n) status(`Restauriere Gesicht ${i + 1} von ${gefunden.length} (${Math.round(k / n * 100)} %) …`);
+            if (k % 6 === 0 || k === n) status(`Restauriere Gesicht ${i + 1} von ${gefunden.length} (${Math.round(k / n * 100)} %)${nurCpu ? ' – CPU, bitte etwas Geduld' : ''} …`);
           };
           status(`Restauriere Gesicht ${i + 1} von ${gefunden.length} …`);
           try {
-            liste.push(await gesichtRestaurieren(st.quelle, gefunden[i], nurCpu, meldung));
+            liste.push(await gesichtRestaurieren(st.quelle, gefunden[i], nurCpu, meldung, wer));
           } catch (e) {
-            if (e instanceof Abbruch || nurCpu) throw e;
-            console.warn('Gesichts-KI auf dem Grafikchip fehlgeschlagen:', e);
-            log('Gesichts-KI Grafikchip-Fehler: ' + String(e.message || e).slice(0, 140));
-            if (IOS) {   // iPhone: KEIN Ausweichen auf die CPU (dort läge alles im Webseiten-Speicher) – Gesichter überspringen
-              status('Gesichtsrestaurierung auf diesem Gerät gerade nicht möglich – es wird nur hochskaliert …', true);
+            if (e instanceof Abbruch) throw e;
+            console.warn('Gesichts-KI fehlgeschlagen:', e);
+            log(`Gesichts-KI-Fehler (${nurCpu ? 'CPU' : 'Grafikchip'}): ` + String(e.message || e).slice(0, 140));
+            if (nurCpu) {   // auch die CPU ging nicht: ohne (weitere) Gesichter weiter hochskalieren
+              status('Gesichtsrestaurierung gerade nicht möglich – es wird nur hochskaliert …', true);
               break;
             }
-            status('Grafikchip-Fehler – Gesichts-KI wechselt auf CPU …');
-            nurCpu = true;
-            liste.push(await gesichtRestaurieren(st.quelle, gefunden[i], nurCpu, meldung));
+            status('Grafikchip-Fehler – Gesichts-KI wechselt auf die CPU …');
+            nurCpu = true; phase('gesicht-cpu');
+            if (IOS) lsSet('gesicht_cpu', '1');   // iPhone/iPad: auch bei den nächsten Läufen gleich die CPU
+            try {
+              liste.push(await gesichtRestaurieren(st.quelle, gefunden[i], nurCpu, meldung, wer + ' (CPU)'));
+            } catch (e2) {
+              if (e2 instanceof Abbruch) throw e2;
+              log('Gesichts-KI-Fehler (CPU): ' + String(e2.message || e2).slice(0, 140));
+              status('Gesichtsrestaurierung gerade nicht möglich – es wird nur hochskaliert …', true);
+              break;
+            }
           }
-          log(`Gesicht ${i + 1} von ${gefunden.length} fertig (${Math.round(performance.now() - tg)} ms${nurCpu ? ', CPU' : ''})`);
+          log(`Gesicht ${i + 1} von ${gefunden.length} fertig (${Math.round(performance.now() - tg)} ms, ${nurCpu ? 'CPU' : 'Grafikchip'})`);
           await pause();
         }
         st.gesichter = liste; anzahl = liste.length;
+        await gesichtSitzungenFreigeben();   // Gesichts-KI aus dem Speicher, bevor hochskaliert wird
       }
-      if (IOS || SPAR) await sitzungenFreigeben();   // Gesichts-KI aus dem Speicher, bevor hochskaliert wird
+      if (IOS || SPAR) await sitzungenFreigeben();
     }
 
     // 2) Hochskalieren
     phase('sr-laden');
+    spur('KI-Modell laden');
     const sitz = await sitzung(st.modell, laden('KI-Modell'));
     phase('sr');
     log(`KI-Modell bereit (${sitz.geraet})`);
     balken.max = kacheln; balken.value = 0;
     let fertig = 0, gemeldet = 0; const tk = performance.now();
     let bild = st.quelle;
+    spur(`Hochskalieren Kachel 1/${kacheln}`);
     for (let i = 0; i < n; i++) {
       const [zw, zh] = i === n - 1 ? [w * zielF, h * zielF] : eingaben[i + 1];
       const vorher = bild;
       bild = await durchgang(bild, zw, zh, sitz, () => {
         fertig++; balken.value = fertig;
+        if (fertig < kacheln) spur(`Hochskalieren Kachel ${fertig + 1}/${kacheln}`);
         const proz = Math.floor(fertig / kacheln * 4) * 25;
         if (proz > gemeldet) { gemeldet = proz; log(`Hochskalieren ${proz} %`); }
         const rest = (performance.now() - tk) / fertig * (kacheln - fertig) / 1000;
-        status(`${n > 1 ? `Durchgang ${i + 1}/${n} · ` : ''}Hochskalieren ${Math.round(fertig / kacheln * 100)} % · noch ca. ${Math.ceil(rest)} s – Bildschirm anlassen`);
+        status(`${n > 1 ? `Durchgang ${i + 1}/${n} · ` : ''}Hochskalieren ${Math.round(fertig / kacheln * 100)} % · noch ca. ${dauerText(rest)} – Bildschirm anlassen`);
       });
       if (vorher !== st.quelle) freigeben(vorher);
     }
     st.ki = bild; st.kiFaktor = zielF;
+    {   // Tempo merken: daraus schätzt die App beim nächsten Mal die Dauer
+      const msK = (performance.now() - tk) / Math.max(1, kacheln);
+      log(`Hochskalieren fertig: ${((performance.now() - tk) / 1000).toFixed(1)} s, ${Math.round(msK)} ms je Kachel (${sitz.geraet})`);
+      lsSet(`tempo_${st.modell}_${T}_${sitz.geraet}`, String(Math.round(msK)));
+    }
 
     // iPhone/iPad: KI-Speicher (Grafikchip) sofort freigeben, bevor das große Ergebnisbild aufgebaut wird
     if (IOS || SPAR) await sitzungenFreigeben();
@@ -778,7 +896,7 @@ async function kiStarten() {
     else { console.error(e); status('Fehler: ' + (e.message || e) + ' – Tipp: kleinere Vergrößerung oder Modell „Schnell“.', true); }
     if (IOS || SPAR) await sitzungenFreigeben();
   } finally {
-    phase('');
+    phase(''); spur('');
     st.laeuft = false; st.abbruch = false;
     $('lauf').classList.remove('an');
     bedienbar(); wachHalten(false);
@@ -1099,9 +1217,12 @@ bedienbar();
   geraetAnzeigen(gpu && SPAR < 2);
   const mb = v => Math.round(v / 2 ** 20);
   const os = ((navigator.userAgent.match(/OS (\d+[_\d]*) like/) || [])[1] || '').replace(/_/g, '.');
-  log(`Start v${APP_VERSION} · ${IOS ? 'iOS ' + os : 'PC/Mac'} · Kachel ${T} · Sparstufe ${SPAR} · WebGPU ${gpu
-    ? `ja (f16 ${a.features.has('shader-f16') ? 'ja' : 'nein'}, Puffer max ${mb(a.limits.maxBufferSize)} MB, Bindung max ${mb(a.limits.maxStorageBufferBindingSize)} MB)`
-    : 'nein'}`);
+  const kurz = { 'shader-f16': 'f16', subgroups: 'subgroups', 'timestamp-query': 'zeit' };
+  const merkmale = gpu ? [...a.features].map(f => kurz[f]).filter(Boolean).join('+') || 'keine' : '';
+  const chip = gpu && a.info ? [a.info.vendor, a.info.architecture].filter(Boolean).join(' ') : '';
+  log(`Start v${APP_VERSION} · ${IOS ? 'iOS ' + os : 'PC/Mac'} · Kachel ${T} · Sparstufe ${SPAR} · Gesichter ${lsGet('gesicht_cpu', '0') === '1' ? 'CPU' : 'Grafikchip'} · WebGPU ${gpu
+    ? `ja (${chip ? chip + ', ' : ''}${merkmale}, Puffer max ${mb(a.limits.maxBufferSize)} MB, Bindung max ${mb(a.limits.maxStorageBufferBindingSize)} MB)`
+    : 'nein'} · ${ort.env.wasm.numThreads} CPU-Thread${ort.env.wasm.numThreads === 1 ? '' : 's'}`);
 })();
 if (absturzHinweis) status(absturzHinweis, true);
 // Diagnose: nach einem Absturz automatisch zeigen, sonst über den Link in der Fußzeile
@@ -1117,8 +1238,11 @@ $('b-spar').onclick = () => {
   lsSet('gesichter', '1');
   location.reload();
 };
-try {   // altes Gesamtmodell der Gesichts-KI (bis v2.5) aus dem Speicher löschen
-  caches.open(MODELL_CACHE).then(c => { for (let i = 0; i < 5; i++) c.delete(`modelle/gesicht.onnx.teil${i}`); }).catch(() => {});
+try {   // nicht mehr benutzte Dateien der Gesichts-KI (bis v2.6) aus dem Speicher löschen
+  caches.open(MODELL_CACHE).then(c => {
+    for (let i = 0; i < 5; i++) c.delete(`modelle/gesicht.onnx.teil${i}`);
+    for (const i of [2, 19, 21, 30]) c.delete(`modelle/gesicht_teil${i}.onnx`);
+  }).catch(() => {});
 } catch { /* egal */ }
 try {   // Modelle älterer App-Versionen aus dem Speicher löschen
   caches.keys().then(ks => ks.filter(k => k.startsWith('bildschaerfer-modelle-') && k !== MODELL_CACHE)
