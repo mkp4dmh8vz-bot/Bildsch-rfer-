@@ -31,7 +31,7 @@ const PHASEN = { foto: 'beim Öffnen des Fotos', 'sr-laden': 'beim Laden des KI-
 const spur = text => lsSet('spur', text);
 let absturzHinweis = '';
 // Neue App-Version: Notbremsen der alten Version zurücksetzen (die Ursache kann behoben sein)
-const APP_VERSION = '2.7';
+const APP_VERSION = '2.7.1';
 if (lsGet('version', '') !== APP_VERSION) {
   lsSet('version', APP_VERSION);
   if (lsGet('gesicht_abstuerze', '0') !== '0') lsSet('gesichter', '1');
@@ -119,59 +119,59 @@ async function gpuEp(gesichtsteil) {
 }
 const teile = (name, n) => Array.from({ length: n }, (_, i) => `modelle/${name}.onnx.teil${i}`);
 const MODELLE = {
-  foto: { teile: teile('foto', 2), bytes: 33_813_527, gross: true, kachel: true,
+  foto: { teile: teile('foto', 2), bytes: 33_813_527, sha256: '77e54e6bf67ac9e23c96848f7bcd4890eadc3c40fe4a85be73d50737258f4c9e', gross: true, kachel: true,
     info: 'Real-ESRGAN x4plus · beste Qualität für Fotos · 34 MB, wird einmalig geladen' },
-  schnell: { teile: ['modelle/schnell.onnx'], bytes: 2_451_153, gross: true, kachel: true,
+  schnell: { teile: ['modelle/schnell.onnx'], bytes: 2_451_153, sha256: 'ac0e370f797d99a600d2dd88884c5e3728a14f1afa50b788e5e5dab94c65887a', gross: true, kachel: true,
     info: 'Real-ESRGAN general v3 · viel schneller, weniger Detail · für 8×/16× ungeeignet' },
-  grafik: { teile: ['modelle/grafik.onnx'], bytes: 9_046_507, gross: true, kachel: true,
+  grafik: { teile: ['modelle/grafik.onnx'], bytes: 9_046_507, sha256: 'e23276a533c612e7c9945a340a698ae2fa142a770b11e43f36ae945f658ec969', gross: true, kachel: true,
     info: 'Real-ESRGAN anime 6B · für Zeichnungen, Grafiken, Comics (ohne Gesichtsrestaurierung)' },
-  erkennung: { teile: ['modelle/erkennung.onnx'], bytes: 1_737_359, gross: false, kachel: false },
+  erkennung: { teile: ['modelle/erkennung.onnx'], bytes: 1_737_359, sha256: '87d5d8222cd759fb9ef14a815f93168879ad229f88557514dca256a4d1ef236b', gross: false, kachel: false },
 };
 // Gesichts-KI (GFPGAN) als Kette: 33 Teilmodelle (je höchstens ~128 MB Rechenspeicher), nacheinander gerechnet;
 // Zwischenergebnisse bleiben als Grafikpuffer. So entsteht nie der Speicherberg des Gesamtmodells.
 // art 'linear': die große lineare Schicht (4096 -> 8192, 4-Bit) rechnet JavaScript selbst (kein Spezialbaustein,
 //   kein Zusatzspeicher); art 'alias': reine Umbenennung (Reshape ohne Formänderung) – keine Kopie.
 const GESICHT_TEILE = [
-  { art: 'onnx', datei: 'modelle/gesicht_teil0.onnx', bytes: 1299, ein: ["input"], aus: ["/m/LeakyRelu_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil1.onnx', bytes: 31145, ein: ["/m/LeakyRelu_output_0"], aus: ["/m/conv_body_down.0/LeakyRelu_1_output_0", "/m/conv_body_down.0/Resize_1_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil2a.onnx', bytes: 17693665, ein: ["/m/conv_body_down.0/LeakyRelu_1_output_0", "/m/conv_body_down.0/Resize_1_output_0"], aus: ["/m/Add_3_output_0", "/m/Reshape_output_0", "/m/condition_scale.0/condition_scale.0.2/Conv_output_0", "/m/condition_scale.1/condition_scale.1.2/Conv_output_0", "/m/condition_scale.2/condition_scale.2.2/Conv_output_0", "/m/condition_shift.0/condition_shift.0.2/Conv_output_0", "/m/condition_shift.1/condition_shift.1.2/Conv_output_0", "/m/condition_shift.2/condition_shift.2.2/Conv_output_0", "/m/conv_body_down.0/Add_output_0", "/m/conv_body_down.1/Add_output_0", "/m/conv_body_down.2/Add_output_0", "/m/conv_body_up.3/LeakyRelu_output_0"] },
-  { art: 'linear', datei: 'modelle/gesicht_linear.bin', bytes: 21004288, ein: ["/m/Reshape_output_0"], aus: ["/m/Reshape_1_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil3.onnx', bytes: 3958052, ein: ["/m/Add_3_output_0", "/m/conv_body_down.2/Add_output_0", "/m/conv_body_up.3/LeakyRelu_output_0"], aus: ["/m/condition_scale.3/condition_scale.3.2/Conv_output_0", "/m/condition_shift.3/condition_shift.3.2/Conv_output_0", "/m/conv_body_up.4/Add_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil4.onnx', bytes: 822993, ein: ["/m/conv_body_down.1/Add_output_0", "/m/conv_body_up.4/Add_output_0"], aus: ["/m/Add_5_output_0", "/m/condition_scale.4/condition_scale.4.2/Conv_output_0", "/m/condition_shift.4/condition_shift.4.2/Conv_output_0", "/m/conv_body_up.5/LeakyRelu_1_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil5.onnx', bytes: 9812, ein: ["/m/Add_5_output_0", "/m/conv_body_up.5/LeakyRelu_1_output_0"], aus: ["/m/conv_body_up.5/Add_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil6.onnx', bytes: 153365, ein: ["/m/conv_body_down.0/Add_output_0", "/m/conv_body_up.5/Add_output_0"], aus: ["/m/Add_6_output_0", "/m/condition_scale.5/condition_scale.5.2/Conv_output_0", "/m/condition_shift.5/condition_shift.5.2/Conv_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil7.onnx', bytes: 38742, ein: ["/m/Add_6_output_0"], aus: ["/m/conv_body_up.6/Resize_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil8.onnx', bytes: 19682, ein: ["/m/conv_body_up.6/Resize_output_0"], aus: ["/m/conv_body_up.6/LeakyRelu_1_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil9.onnx', bytes: 5032, ein: ["/m/Add_6_output_0"], aus: ["/m/conv_body_up.6/skip/Conv_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil10.onnx', bytes: 13785202, ein: ["/m/Reshape_1_output_0", "/m/condition_scale.0/condition_scale.0.2/Conv_output_0", "/m/condition_scale.1/condition_scale.1.2/Conv_output_0", "/m/condition_shift.0/condition_shift.0.2/Conv_output_0", "/m/condition_shift.1/condition_shift.1.2/Conv_output_0", "/m/conv_body_up.6/LeakyRelu_1_output_0", "/m/conv_body_up.6/skip/Conv_output_0"], aus: ["/m/condition_scale.6/condition_scale.6.2/Conv_output_0", "/m/condition_shift.6/condition_shift.6.2/Conv_output_0", "/m/stylegan_decoder/style_convs.3/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.0/Add_1_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil11.onnx', bytes: 11109381, ein: ["/m/Reshape_1_output_0", "/m/condition_scale.2/condition_scale.2.2/Conv_output_0", "/m/condition_scale.3/condition_scale.3.2/Conv_output_0", "/m/condition_shift.2/condition_shift.2.2/Conv_output_0", "/m/condition_shift.3/condition_shift.3.2/Conv_output_0", "/m/stylegan_decoder/style_convs.3/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.0/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.7/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.2/Add_1_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil12.onnx', bytes: 1747430, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.7/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.2/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.8/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.3/Add_1_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil13.onnx', bytes: 750083, ein: ["/m/Reshape_1_output_0", "/m/condition_scale.4/condition_scale.4.2/Conv_output_0", "/m/condition_shift.4/condition_shift.4.2/Conv_output_0", "/m/stylegan_decoder/style_convs.8/activate/LeakyRelu_output_0"], aus: ["/m/stylegan_decoder/style_convs.9/activate/LeakyRelu_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil14.onnx', bytes: 576019, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.9/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.3/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.10/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.10/modulated_conv/Resize_output_0", "/m/stylegan_decoder/to_rgbs.4/Add_1_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil15.onnx', bytes: 1193, ein: ["/m/stylegan_decoder/style_convs.10/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.10/modulated_conv/Resize_output_0"], aus: ["/m/stylegan_decoder/style_convs.10/modulated_conv/Conv_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil16.onnx', bytes: 357504, ein: ["/m/Reshape_1_output_0", "/m/condition_scale.5/condition_scale.5.2/Conv_output_0", "/m/condition_shift.5/condition_shift.5.2/Conv_output_0", "/m/stylegan_decoder/style_convs.10/modulated_conv/Conv_output_0"], aus: ["/m/stylegan_decoder/style_convs.11/activate/LeakyRelu_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil17.onnx', bytes: 219256, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.11/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.4/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/to_rgbs.5/Add_1_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil18.onnx', bytes: 807, ein: ["/m/stylegan_decoder/style_convs.11/activate/LeakyRelu_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Resize_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil0.onnx', bytes: 1299, sha256: 'b447fe10fc122c22bb957a784463a6d2e77b865378bd2387d863ae758720c757', ein: ["input"], aus: ["/m/LeakyRelu_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil1.onnx', bytes: 31145, sha256: 'ec63ee7213dc6b86bcd5fb0ab3c148c7dd5669e204441332cf48763b5bfb4ceb', ein: ["/m/LeakyRelu_output_0"], aus: ["/m/conv_body_down.0/LeakyRelu_1_output_0", "/m/conv_body_down.0/Resize_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil2a.onnx', bytes: 17693665, sha256: '881fe71dec227dabed44a05d1be3878dd74ff7e855cc23562d3ab25b1947bb29', ein: ["/m/conv_body_down.0/LeakyRelu_1_output_0", "/m/conv_body_down.0/Resize_1_output_0"], aus: ["/m/Add_3_output_0", "/m/Reshape_output_0", "/m/condition_scale.0/condition_scale.0.2/Conv_output_0", "/m/condition_scale.1/condition_scale.1.2/Conv_output_0", "/m/condition_scale.2/condition_scale.2.2/Conv_output_0", "/m/condition_shift.0/condition_shift.0.2/Conv_output_0", "/m/condition_shift.1/condition_shift.1.2/Conv_output_0", "/m/condition_shift.2/condition_shift.2.2/Conv_output_0", "/m/conv_body_down.0/Add_output_0", "/m/conv_body_down.1/Add_output_0", "/m/conv_body_down.2/Add_output_0", "/m/conv_body_up.3/LeakyRelu_output_0"] },
+  { art: 'linear', datei: 'modelle/gesicht_linear.bin', bytes: 21004288, sha256: 'b79050de371e382e5dd75d8f7b4ee98850136dcac477a4a37fd6316cd642a286', ein: ["/m/Reshape_output_0"], aus: ["/m/Reshape_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil3.onnx', bytes: 3958052, sha256: 'd3d8ffc34428ce9f5f84e4ed33b0345dfc9f0b2bc142457d2247e39e5a4eab1b', ein: ["/m/Add_3_output_0", "/m/conv_body_down.2/Add_output_0", "/m/conv_body_up.3/LeakyRelu_output_0"], aus: ["/m/condition_scale.3/condition_scale.3.2/Conv_output_0", "/m/condition_shift.3/condition_shift.3.2/Conv_output_0", "/m/conv_body_up.4/Add_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil4.onnx', bytes: 822993, sha256: '6e64cc483af99d3b513d9554b6a9f5d81b7a5050561c57486d4ed182c9f7ee93', ein: ["/m/conv_body_down.1/Add_output_0", "/m/conv_body_up.4/Add_output_0"], aus: ["/m/Add_5_output_0", "/m/condition_scale.4/condition_scale.4.2/Conv_output_0", "/m/condition_shift.4/condition_shift.4.2/Conv_output_0", "/m/conv_body_up.5/LeakyRelu_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil5.onnx', bytes: 9812, sha256: 'f2c37e1ca7f3975a7dcacfc290ac499c707c4d00e2eabb87171d876f90561bcb', ein: ["/m/Add_5_output_0", "/m/conv_body_up.5/LeakyRelu_1_output_0"], aus: ["/m/conv_body_up.5/Add_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil6.onnx', bytes: 153365, sha256: '9366b9d57fd83bdaabfcb6e8e419486464888b18b95ed7c5a151abd1d11a6177', ein: ["/m/conv_body_down.0/Add_output_0", "/m/conv_body_up.5/Add_output_0"], aus: ["/m/Add_6_output_0", "/m/condition_scale.5/condition_scale.5.2/Conv_output_0", "/m/condition_shift.5/condition_shift.5.2/Conv_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil7.onnx', bytes: 38742, sha256: 'c1c04e04a029854a28b22acd65f418c80981d3c842a170844ef56f01fa723e3c', ein: ["/m/Add_6_output_0"], aus: ["/m/conv_body_up.6/Resize_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil8.onnx', bytes: 19682, sha256: '82755ea62f4af975345177298592658ddb6b71ecbc4bc87ecbcf341600361843', ein: ["/m/conv_body_up.6/Resize_output_0"], aus: ["/m/conv_body_up.6/LeakyRelu_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil9.onnx', bytes: 5032, sha256: '37ea6b18cc236fa104c8b1feb5ee66ece67a20ddcc537fccd28bd8e3ab230a38', ein: ["/m/Add_6_output_0"], aus: ["/m/conv_body_up.6/skip/Conv_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil10.onnx', bytes: 13785202, sha256: 'ff1ba08146c25caff3bc5459b9c017ccd3aa42e80410487aece37d303590a5c7', ein: ["/m/Reshape_1_output_0", "/m/condition_scale.0/condition_scale.0.2/Conv_output_0", "/m/condition_scale.1/condition_scale.1.2/Conv_output_0", "/m/condition_shift.0/condition_shift.0.2/Conv_output_0", "/m/condition_shift.1/condition_shift.1.2/Conv_output_0", "/m/conv_body_up.6/LeakyRelu_1_output_0", "/m/conv_body_up.6/skip/Conv_output_0"], aus: ["/m/condition_scale.6/condition_scale.6.2/Conv_output_0", "/m/condition_shift.6/condition_shift.6.2/Conv_output_0", "/m/stylegan_decoder/style_convs.3/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.0/Add_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil11.onnx', bytes: 11109381, sha256: 'f3728c569c892093e398a4187db511b20a0bd59b1ecf2a92aa478528471d8c35', ein: ["/m/Reshape_1_output_0", "/m/condition_scale.2/condition_scale.2.2/Conv_output_0", "/m/condition_scale.3/condition_scale.3.2/Conv_output_0", "/m/condition_shift.2/condition_shift.2.2/Conv_output_0", "/m/condition_shift.3/condition_shift.3.2/Conv_output_0", "/m/stylegan_decoder/style_convs.3/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.0/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.7/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.2/Add_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil12.onnx', bytes: 1747430, sha256: '87384e01e350f97cc83f0fbb01667606ebfdb03d74b1cc7c4df80ac09c0204ae', ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.7/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.2/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.8/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.3/Add_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil13.onnx', bytes: 750083, sha256: '4a3c2b1dbb2bbae69a19fc43bbfe79a24be3ccc2f9cc87af042ffe0a2baf7c74', ein: ["/m/Reshape_1_output_0", "/m/condition_scale.4/condition_scale.4.2/Conv_output_0", "/m/condition_shift.4/condition_shift.4.2/Conv_output_0", "/m/stylegan_decoder/style_convs.8/activate/LeakyRelu_output_0"], aus: ["/m/stylegan_decoder/style_convs.9/activate/LeakyRelu_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil14.onnx', bytes: 576019, sha256: '5c826fab4bc3dec0edf6d517215ae996d9a4302aae4f26b8fbc2be05ecc8ce0d', ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.9/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.3/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.10/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.10/modulated_conv/Resize_output_0", "/m/stylegan_decoder/to_rgbs.4/Add_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil15.onnx', bytes: 1193, sha256: '27a3944c57dc58594a2ea749ba6042b6156ddb50d2c52f79bc5f4d2d995d120c', ein: ["/m/stylegan_decoder/style_convs.10/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.10/modulated_conv/Resize_output_0"], aus: ["/m/stylegan_decoder/style_convs.10/modulated_conv/Conv_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil16.onnx', bytes: 357504, sha256: '6963b6fd830d929018a0cc2c3935acc7c00b8af8703645584c6cd274a5dbd6ec', ein: ["/m/Reshape_1_output_0", "/m/condition_scale.5/condition_scale.5.2/Conv_output_0", "/m/condition_shift.5/condition_shift.5.2/Conv_output_0", "/m/stylegan_decoder/style_convs.10/modulated_conv/Conv_output_0"], aus: ["/m/stylegan_decoder/style_convs.11/activate/LeakyRelu_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil17.onnx', bytes: 219256, sha256: '8b66a4ff31a99fb8abce6fff5cd932e587e106c3e5cfc2245ca0fc23e2ac61ab', ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.11/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.4/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/to_rgbs.5/Add_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil18.onnx', bytes: 807, sha256: 'c616d7cce0cc1622c4f5adb0ea7e545649260cd867a323d4cb16bc38e457f538', ein: ["/m/stylegan_decoder/style_convs.11/activate/LeakyRelu_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Resize_output_0"] },
   { art: 'alias', ein: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Resize_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_3_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil20.onnx', bytes: 697, ein: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_3_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Conv_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil20.onnx', bytes: 697, sha256: '3926f21a6944cd5fb5f503cf335f516fdf27db60240273ef8ce6a18ff06eb18a', ein: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_3_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Conv_output_0"] },
   { art: 'alias', ein: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Conv_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_4_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil22.onnx', bytes: 574, ein: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_4_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/Mul_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil23.onnx', bytes: 262729, ein: ["/m/stylegan_decoder/style_convs.12/Mul_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/Add_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil24.onnx', bytes: 702, ein: ["/m/stylegan_decoder/style_convs.12/Add_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/Add_1_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil25.onnx', bytes: 416, ein: ["/m/stylegan_decoder/style_convs.12/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/activate/LeakyRelu_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil26.onnx', bytes: 1119, ein: ["/m/condition_scale.6/condition_scale.6.2/Conv_output_0", "/m/condition_shift.6/condition_shift.6.2/Conv_output_0", "/m/stylegan_decoder/style_convs.12/activate/LeakyRelu_output_0"], aus: ["/m/stylegan_decoder/Add_6_output_0", "/m/stylegan_decoder/Split_6_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil27.onnx', bytes: 408, ein: ["/m/stylegan_decoder/Add_6_output_0", "/m/stylegan_decoder/Split_6_output_0"], aus: ["/m/stylegan_decoder/Concat_6_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil28.onnx', bytes: 76787, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/Concat_6_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_3_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil29.onnx', bytes: 695, ein: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_3_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Conv_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil22.onnx', bytes: 574, sha256: '7b453b83cfa490cf6e636cec92b0cf43dba39e28664845bd2f4224c4c96ab2b3', ein: ["/m/stylegan_decoder/style_convs.12/modulated_conv/Reshape_4_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/Mul_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil23.onnx', bytes: 262729, sha256: '15b8e2b6834c56382aee9736f70e6145fd36f02918d9b0926516cbfb1712be88', ein: ["/m/stylegan_decoder/style_convs.12/Mul_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/Add_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil24.onnx', bytes: 702, sha256: 'c7e3205ac8f7cca8eec9d81bdfbbc5c4fbe732f92c52a40c7e3c08182b85def1', ein: ["/m/stylegan_decoder/style_convs.12/Add_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/Add_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil25.onnx', bytes: 416, sha256: 'd542dfe9a6fc2542294e7b88fc2bce971ab1b5da6d5459d42165987837b9e7d2', ein: ["/m/stylegan_decoder/style_convs.12/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.12/activate/LeakyRelu_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil26.onnx', bytes: 1119, sha256: 'd2a2e64e7f321a03d1f9eeabc15553285b9fc5c82f17f7d1e60e5dc56c73759f', ein: ["/m/condition_scale.6/condition_scale.6.2/Conv_output_0", "/m/condition_shift.6/condition_shift.6.2/Conv_output_0", "/m/stylegan_decoder/style_convs.12/activate/LeakyRelu_output_0"], aus: ["/m/stylegan_decoder/Add_6_output_0", "/m/stylegan_decoder/Split_6_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil27.onnx', bytes: 408, sha256: '8edcba505b8bf317ea7f53ea5a1ca88f694a473c2c330334a90f405c7e67c1bd', ein: ["/m/stylegan_decoder/Add_6_output_0", "/m/stylegan_decoder/Split_6_output_0"], aus: ["/m/stylegan_decoder/Concat_6_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil28.onnx', bytes: 76787, sha256: '2ef8054d2b9a0fa52eb2e3ebfdd351c50b7419d548c5128bd85cce14e13d7896', ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/Concat_6_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_3_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil29.onnx', bytes: 695, sha256: 'e1f4aa21d21af72dd58d5f749bc21fb6efbc8540744bc1e25b92bbb547a07d24', ein: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_2_output_0", "/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_3_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Conv_output_0"] },
   { art: 'alias', ein: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Conv_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_4_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil31.onnx', bytes: 574, ein: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_4_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/Mul_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil32.onnx', bytes: 262729, ein: ["/m/stylegan_decoder/style_convs.13/Mul_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/Add_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil33.onnx', bytes: 702, ein: ["/m/stylegan_decoder/style_convs.13/Add_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/Add_1_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil34.onnx', bytes: 35666, ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.13/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.6/modulated_conv/Reshape_output_0"] },
-  { art: 'onnx', datei: 'modelle/gesicht_teil35.onnx', bytes: 4550, ein: ["/m/stylegan_decoder/style_convs.13/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.5/Add_1_output_0", "/m/stylegan_decoder/to_rgbs.6/modulated_conv/Reshape_output_0"], aus: ["output"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil31.onnx', bytes: 574, sha256: 'c2202461e9a2cd62c76636aa7e87a1351e6949ad983d70ea3bcdadc85baaefa1', ein: ["/m/stylegan_decoder/style_convs.13/modulated_conv/Reshape_4_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/Mul_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil32.onnx', bytes: 262729, sha256: '8c5b1edc3d4ed0aebbb717975608ce374c633f051b7dad3136d67d1d7aa5ba86', ein: ["/m/stylegan_decoder/style_convs.13/Mul_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/Add_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil33.onnx', bytes: 702, sha256: '6cc2e89cf6e40153022a95b766cc74ea7fabc885781844f4c71dee714ecebbb4', ein: ["/m/stylegan_decoder/style_convs.13/Add_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/Add_1_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil34.onnx', bytes: 35666, sha256: 'c9a205dc451d6967291d368a0c3f68e623a6241dc0434b73f02e4d0ec9c02a86', ein: ["/m/Reshape_1_output_0", "/m/stylegan_decoder/style_convs.13/Add_1_output_0"], aus: ["/m/stylegan_decoder/style_convs.13/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.6/modulated_conv/Reshape_output_0"] },
+  { art: 'onnx', datei: 'modelle/gesicht_teil35.onnx', bytes: 4550, sha256: 'c00b2f9a3aeb31128cb20dc6a02b8b6e8b1cb8478e213307ae8b92532b12649e', ein: ["/m/stylegan_decoder/style_convs.13/activate/LeakyRelu_output_0", "/m/stylegan_decoder/to_rgbs.5/Add_1_output_0", "/m/stylegan_decoder/to_rgbs.6/modulated_conv/Reshape_output_0"], aus: ["output"] },
 ];
 GESICHT_TEILE.forEach((t, k) => {
-  if (t.datei) MODELLE['gesicht' + k] = { teile: [t.datei], bytes: t.bytes, gross: false, kachel: false, gesichtsteil: true };
+  if (t.datei) MODELLE['gesicht' + k] = { teile: [t.datei], bytes: t.bytes, sha256: t.sha256, gross: false, kachel: false, gesichtsteil: true };
 });
 // FFHQ-Schablone (5 Punkte: Augen, Nase, Mundwinkel) für 512×512 – wie facexlib/GFPGAN
 const VORLAGE = [[192.98138, 239.94708], [318.90277, 240.1936], [256.63416, 314.01935],
@@ -272,7 +272,10 @@ async function frischNeuladen(blob, name) {
   } catch (e) { log('Neuladen nicht möglich: ' + (e.message || e)); return false; }
 }
 async function auftragFortsetzen() {
-  if (!new URLSearchParams(location.search).has('weiter')) return;
+  if (!new URLSearchParams(location.search).has('weiter')) {   // kein Auftrag: liegengebliebenes Foto löschen
+    try { await caches.delete(AUFTRAG_CACHE); } catch { /* egal */ }
+    return;
+  }
   history.replaceState(null, '', location.pathname);   // bereinigen, bevor gerechnet wird
   let c, info, bildAntwort;
   try { c = await caches.open(AUFTRAG_CACHE); info = await c.match('auftrag-info'); bildAntwort = await c.match('auftrag-bild'); } catch { /* nichts */ }
@@ -403,14 +406,19 @@ function faktorGeaendert() {
 // ---------- KI: Modelle laden ----------
 // Modell laden: Teile direkt in einen vorab angelegten Puffer streamen (keine Zwischenkopien –
 // wichtig fürs iPhone). Beim ersten Mal parallel in den Browser-Cache schreiben.
+// Sicherheit: Frisch aus dem Netz geladene Modelle werden per SHA-256 gegen die hier hinterlegte
+// Prüfsumme geprüft (beschädigte oder veränderte Dateien werden verworfen, nicht benutzt).
+const sha256hex = async bytes => [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))]
+  .map(b => b.toString(16).padStart(2, '0')).join('');
 async function modellBytes(key, fortschritt, zweiterVersuch = false) {
   const m = MODELLE[key];
   let cache = null;
   try { cache = await caches.open(MODELL_CACHE); } catch { /* privat / nicht verfügbar */ }
-  const ges = new Uint8Array(m.bytes); let pos = 0;
+  const ges = new Uint8Array(m.bytes); let pos = 0, ausNetz = false;
   for (const url of m.teile) {
     let antwort = cache && await cache.match(url), speichern = null;
     if (!antwort) {
+      ausNetz = true;
       antwort = await fetch(url);
       if (!antwort.ok) throw new Error(`Modell-Download fehlgeschlagen (${antwort.status}): ${url}`);
       if (cache) speichern = cache.put(url, antwort.clone()).catch(() => { /* Speicher voll */ });
@@ -430,6 +438,12 @@ async function modellBytes(key, fortschritt, zweiterVersuch = false) {
     if (cache) for (const url of m.teile) await cache.delete(url).catch(() => {});
     if (!zweiterVersuch) return modellBytes(key, fortschritt, true);
     throw new Error('Modelldatei unvollständig – bitte Internetverbindung prüfen und erneut versuchen.');
+  }
+  if (ausNetz && m.sha256 && await sha256hex(ges) !== m.sha256) {   // Download beschädigt oder verändert
+    log(`Prüfsumme falsch: ${key}`);
+    if (cache) for (const url of m.teile) await cache.delete(url).catch(() => {});
+    if (!zweiterVersuch) return modellBytes(key, fortschritt, true);
+    throw new Error('Modelldatei fehlerhaft (Prüfsumme stimmt nicht) – bitte später erneut versuchen.');
   }
   return ges;
 }
@@ -1260,5 +1274,4 @@ if ('serviceWorker' in navigator) {
   });
 }
 window.addEventListener('unhandledrejection', e => status('Fehler: ' + (e.reason?.message || e.reason), true));
-window.__bs = { st, bildLaden, kiStarten, basisNeu, av, sitzungen };   // für automatische Tests
 auftragFortsetzen();   // nach „frischem Speicher“-Neuladen: Foto wieder öffnen, ggf. Durchlauf starten

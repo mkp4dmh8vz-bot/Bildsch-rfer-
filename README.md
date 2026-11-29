@@ -26,3 +26,9 @@ Fotos werden **nicht hochgeladen**: Die KI rechnet lokal auf dem Gerät (Grafikc
 ## Technik
 Statische Seite (GitHub Pages), [ONNX Runtime Web](https://onnxruntime.ai/) mit WebGPU-Backend,
 Modelle im ONNX-Format. Details und Lizenzen: [LIZENZEN.md](LIZENZEN.md).
+
+## Sicherheit
+- Fotos verlassen das Gerät nicht; die Seite lädt nur eigene Dateien (strenge Content-Security-Policy,
+  kein Datenversand an fremde Server, kein Einbetten in fremde Seiten).
+- Alle KI-Modelle werden beim Download per SHA-256-Prüfsumme kontrolliert; ONNX Runtime ist unverändert
+  aus dem offiziellen npm-Paket (onnxruntime-web 1.30.0).

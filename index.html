@@ -2,6 +2,10 @@
 <html lang="de">
 <head>
 <meta charset="utf-8">
+<!-- Sicherheit: nur eigene Skripte/Dateien, keine fremden Server, keine Formulare/Plugins.
+     'wasm-unsafe-eval' erlaubt nur das Übersetzen von WebAssembly (KI-Bibliothek), kein eval von Text. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; manifest-src 'self'">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Bildschärfer</title>
 <meta name="description" content="KI-Superresolution und Gesichtsrestaurierung direkt im Browser – Fotos werden nicht hochgeladen.">
@@ -231,7 +235,7 @@
         <button class="btn" id="b-download">Herunterladen</button>
       </div>
     </section>
-    <footer>Bildschärfer Web v2.7 · KI: Real-ESRGAN, GFPGAN · <a href="https://github.com/mkp4dmh8vz-bot/Bildsch-rfer-/blob/main/LIZENZEN.md" target="_blank" rel="noopener">Lizenzen</a> · <a href="#" id="l-diagnose">Diagnose</a></footer>
+    <footer>Bildschärfer Web v2.7.1 · KI: Real-ESRGAN, GFPGAN · <a href="https://github.com/mkp4dmh8vz-bot/Bildsch-rfer-/blob/main/LIZENZEN.md" target="_blank" rel="noopener noreferrer">Lizenzen</a> · <a href="#" id="l-diagnose">Diagnose</a></footer>
   </div>
 </main>
 <script type="module" src="app.js"></script>
