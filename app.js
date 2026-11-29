@@ -2,6 +2,16 @@
 // Alles läuft lokal auf dem Gerät (WebGPU, sonst CPU): Fotos werden nicht hochgeladen.
 import * as ort from './ort/ort.webgpu.min.mjs';
 
+// Sicherheit: nie eingebettet in einer fremden Seite laufen (Schutz vor „Clickjacking“). GitHub Pages kann
+// keinen Schutz-Header senden, und der Service-Worker greift in fremden Seiten nicht – darum hier direkt.
+if (window.top !== window.self) {
+  const a = document.createElement('a');
+  a.href = location.href; a.target = '_blank'; a.rel = 'noopener noreferrer';
+  a.textContent = 'Bildschärfer in eigenem Fenster öffnen';
+  document.body.replaceChildren(a);
+  throw new Error('Bildschärfer läuft nicht eingebettet in fremden Seiten.');
+}
+
 const lsGet = (k, d) => { try { return localStorage.getItem('bs_' + k) ?? d; } catch { return d; } };
 const lsSet = (k, v) => { try { localStorage.setItem('bs_' + k, v); } catch { /* egal */ } };
 
@@ -31,7 +41,7 @@ const PHASEN = { foto: 'beim Öffnen des Fotos', 'sr-laden': 'beim Laden des KI-
 const spur = text => lsSet('spur', text);
 let absturzHinweis = '';
 // Neue App-Version: Notbremsen der alten Version zurücksetzen (die Ursache kann behoben sein)
-const APP_VERSION = '2.7.1';
+const APP_VERSION = '2.7.2';
 if (lsGet('version', '') !== APP_VERSION) {
   lsSet('version', APP_VERSION);
   if (lsGet('gesicht_abstuerze', '0') !== '0') lsSet('gesichter', '1');

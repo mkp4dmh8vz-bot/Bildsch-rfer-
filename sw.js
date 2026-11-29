@@ -6,7 +6,7 @@
 //   Content-Security-Policy inkl. Schutz vor Einbetten in fremde Seiten, nosniff, kein Referrer,
 //   keine Kamera/Mikrofon/Standort-Rechte
 // KI-Modelle (modelle/) speichert app.js selbst im Cache.
-const VERSION = 'v2.7.1';
+const VERSION = 'v2.7.2';
 const SHELL = 'bildschaerfer-shell-' + VERSION;
 const LAUFZEIT = 'bildschaerfer-ort-1.30.0';
 const DATEIEN = ['./', 'index.html', 'app.js', 'ort/ort.webgpu.min.mjs', 'manifest.webmanifest',
