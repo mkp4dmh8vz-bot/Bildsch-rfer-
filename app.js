@@ -10,25 +10,41 @@ const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform ==
 const MOBIL = IOS || /Android/i.test(navigator.userAgent);
 const MAUS = matchMedia('(hover: hover) and (pointer: fine)').matches;
 
+// ---------- Diagnoseprotokoll ----------
+// Die letzten Schritte werden im Browser gespeichert; nach einem Absturz zeigt die App sie an.
+function log(text) {
+  try {
+    const l = JSON.parse(localStorage.getItem('bs_log') || '[]');
+    l.push(new Date().toLocaleTimeString('de-DE') + ' ' + text);
+    localStorage.setItem('bs_log', JSON.stringify(l.slice(-40)));
+  } catch { /* egal */ }
+}
+const logZeilen = () => { try { return JSON.parse(localStorage.getItem('bs_log') || '[]'); } catch { return []; } };
+
 // ---------- Absturzerkennung ----------
 // iOS beendet Webseiten bei Speichermangel hart (Seite lädt neu). Vor jedem schweren Schritt wird die
 // Phase gespeichert; steht beim Start noch eine Phase da, ist der letzte Lauf abgestürzt -> Sparmodus.
-const PHASEN = { 'sr-laden': 'beim Laden des KI-Modells', sr: 'beim Hochskalieren', anzeige: 'beim Anzeigen des Ergebnisses',
-  'gesicht-laden': 'beim Laden der Gesichts-KI', gesicht: 'bei der Gesichtsrestaurierung' };
+const PHASEN = { foto: 'beim Öffnen des Fotos', 'sr-laden': 'beim Laden des KI-Modells', sr: 'beim Hochskalieren',
+  anzeige: 'beim Anzeigen des Ergebnisses', 'gesicht-laden': 'beim Laden der Gesichts-KI', gesicht: 'bei der Gesichtsrestaurierung' };
 let absturzHinweis = '';
 // Neue App-Version: Notbremsen der alten Version zurücksetzen (die Ursache kann behoben sein)
-const APP_VERSION = '2.3';
+const APP_VERSION = '2.4';
 if (lsGet('version', '') !== APP_VERSION) {
   lsSet('version', APP_VERSION);
   if (lsGet('gesicht_abstuerze', '0') !== '0') lsSet('gesichter', '1');
-  for (const k of ['sparstufe', 'gesicht_cpu', 'gesicht_abstuerze']) lsSet(k, '0');
+  for (const k of ['sparstufe', 'gesicht_cpu', 'gesicht_abstuerze', 'quelle_klein']) lsSet(k, '0');
   lsSet('phase', '');
 }
+const ABSTURZ = lsGet('phase', '');
 {
-  const p = lsGet('phase', '');
+  const p = ABSTURZ;
   if (p) {
     lsSet('phase', '');
-    if (p.startsWith('gesicht')) {
+    log('ABSTURZ erkannt in Phase: ' + p);
+    if (p === 'foto') {
+      lsSet('quelle_klein', '1');
+      absturzHinweis = 'Fotos werden ab jetzt beim Öffnen stärker verkleinert (max. 6 Megapixel).';
+    } else if (p.startsWith('gesicht')) {
       // CPU wäre hier keine Hilfe (dort läge alles im Speicher der Webseite) -> Gesichter abschalten
       lsSet('gesicht_abstuerze', String(+lsGet('gesicht_abstuerze', '0') + 1));
       lsSet('gesichter', '0');
@@ -51,7 +67,8 @@ ort.env.logLevel = 'error';
 
 const MAX_PIXEL = SPAR ? 8_000_000 : IOS ? 12_000_000 : 64_000_000;   // iOS: Speicher und Canvas-Grenze (16,7 MP)
 const MAX_KANTE = 16_384;
-const MAX_QUELLE = IOS ? 12_000_000 : 24_000_000;  // größere Fotos werden beim Öffnen verkleinert
+// größere Fotos werden beim Öffnen verkleinert (iPhone nach Absturz beim Öffnen: 6 MP)
+const MAX_QUELLE = IOS ? (lsGet('quelle_klein', '0') === '1' ? 6_000_000 : 12_000_000) : 24_000_000;
 
 // ---------- KI-Konstanten ----------
 // Kachelgröße T (inkl. 16 px Überlappung je Seite). Größte Zwischenwerte im Modell: 64 Kanäle × (4T)² × 4 Byte
@@ -154,45 +171,43 @@ window.addEventListener('paste', e => {
 
 // ---------- Frischer Speicher (iPhone/iPad) ----------
 // Der Speicher der KI-Bibliothek (WebAssembly) kann nur wachsen, nie schrumpfen. Darum startet auf dem
-// iPhone jeder weitere Durchlauf und jedes neue Foto in einer frisch geladenen Seite: Foto kurz im
-// Browser-Speicher ablegen, neu laden, automatisch weitermachen – wie beim ersten Durchlauf.
+// iPhone jeder weitere KI-Durchlauf in einer frisch geladenen Seite: Foto und Einstellungen im Cache
+// ablegen (abgewartet, also sicher gespeichert), Seite mit ?weiter=… neu laden, automatisch weitermachen.
+// Die Adresse wird vor der schweren Arbeit bereinigt und der Auftrag gelöscht – stürzt die Seite trotzdem
+// ab, lädt Safari die bereinigte Adresse und es gibt keine Absturzschleife.
 const AUFTRAG_CACHE = 'bildschaerfer-auftrag';
-async function frischNeuladen(blob, name, autostart) {
+async function frischNeuladen(blob, name) {
   try {
     const c = await caches.open(AUFTRAG_CACHE);
     await c.put('auftrag-bild', new Response(blob, { headers: { 'Content-Type': blob.type || 'image/png' } }));
-    lsSet('auftrag', JSON.stringify({ name, autostart, faktor: st.faktor, anteil: $('sl-anteil').value,
-      gesicht: $('sl-gesicht').value, zeit: Date.now() }));
-    if (!lsGet('auftrag', '')) return false;   // kein localStorage (z. B. privater Modus)
-    location.reload();
+    await c.put('auftrag-info', new Response(JSON.stringify({ name, faktor: st.faktor, anteil: $('sl-anteil').value,
+      gesicht: $('sl-gesicht').value, zeit: Date.now() }), { headers: { 'Content-Type': 'application/json' } }));
+    log('Neuladen für frischen Speicher');
+    location.replace(location.pathname + '?weiter=' + Date.now());
     return true;
-  } catch { return false; }
+  } catch (e) { log('Neuladen nicht möglich: ' + (e.message || e)); return false; }
 }
 async function auftragFortsetzen() {
-  const roh = lsGet('auftrag', '');
-  if (!roh) return;
-  lsSet('auftrag', '');   // sofort löschen: nach einem Absturz keine Endlosschleife
-  let j, c, r;
-  try { j = JSON.parse(roh); c = await caches.open(AUFTRAG_CACHE); r = await c.match('auftrag-bild'); } catch { return; }
-  if (!r) return;
-  const blob = await r.blob();
-  c.delete('auftrag-bild').catch(() => {});
+  if (!new URLSearchParams(location.search).has('weiter')) return;
+  history.replaceState(null, '', location.pathname);   // bereinigen, bevor gerechnet wird
+  let c, info, bildAntwort;
+  try { c = await caches.open(AUFTRAG_CACHE); info = await c.match('auftrag-info'); bildAntwort = await c.match('auftrag-bild'); } catch { /* nichts */ }
+  if (!info || !bildAntwort) { status('Das Foto konnte nach dem Neuladen nicht wiederhergestellt werden – bitte erneut wählen.', true); return; }
+  const j = await info.json(), blob = await bildAntwort.blob();
+  await c.delete('auftrag-info').catch(() => {}); await c.delete('auftrag-bild').catch(() => {});
   if (Date.now() - (j.zeit || 0) > 10 * 60_000) return;   // veraltet
   await bildLaden(new File([blob], j.name || 'bild.png', { type: blob.type || 'image/png' }));
   if (!st.geladen) return;
   for (const [id, v] of [['sl-anteil', j.anteil], ['sl-gesicht', j.gesicht]]) {
     if (v != null) { $(id).value = v; $('w-' + id.slice(3)).textContent = v + ' %'; }
   }
-  const knopf = $('seg-faktor').querySelector(`[data-v="${j.faktor}"]`);   // Vergrößerung nur beim Wiederholen übernehmen
-  if (j.autostart && knopf && !knopf.disabled) { st.faktor = +j.faktor; setzeFaktor(st.faktor); groesseAnzeigen(); }
-  if (j.autostart) { status('Speicher ist frisch – der Durchlauf startet …'); await pause(); kiStarten(); }
+  const knopf = $('seg-faktor').querySelector(`[data-v="${j.faktor}"]`);
+  if (knopf && !knopf.disabled) { st.faktor = +j.faktor; setzeFaktor(st.faktor); groesseAnzeigen(); }
+  if (ABSTURZ) return;   // nach einem Absturz nichts automatisch starten
+  status('Speicher ist frisch – der Durchlauf startet …'); await pause(); kiStarten();
 }
-async function neuesBild(datei) {
+async function neuesBild(datei) {   // ein neues Foto wird direkt geöffnet (altes vorher freigegeben)
   if (st.laeuft) return;
-  if (IOS && st.laufGemacht) {
-    status('Speicher wird frisch gemacht …');
-    if (await frischNeuladen(datei, datei.name || 'bild', false)) return;
-  }
   await bildLaden(datei);
 }
 
@@ -221,11 +236,18 @@ function entsaettigtPruefen(c) {
 }
 
 async function bildLaden(datei) {
+  // Altes Foto samt Ergebnis zuerst freigeben – dann liegt nur das neue Foto im Speicher
+  freigeben(st.ki); st.ki = null; st.kiFaktor = 0; st.gesichter = null;
+  st.basis = st.blur = st.ausgabe = null; exportVerwerfen();
+  cvN.width = 1; cvN.height = 1;
+  phase('foto');
+  log(`Foto öffnen: ${datei.type || 'Typ ?'}, ${mp(datei.size)} MB`);
   const url = URL.createObjectURL(datei);
   try {
     const img = new Image();
     img.src = url;
     await img.decode();
+    log(`Foto dekodiert: ${img.naturalWidth}×${img.naturalHeight} px`);
     let w = img.naturalWidth, h = img.naturalHeight, hinweis = '';
     if (w * h > MAX_QUELLE) {
       const f = Math.sqrt(MAX_QUELLE / (w * h));
@@ -238,7 +260,7 @@ async function bildLaden(datei) {
     x.fillStyle = '#fff'; x.fillRect(0, 0, w, h);   // Transparenz -> weiß
     x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high';
     x.drawImage(img, 0, 0, w, h);
-    freigeben(st.ki); st.ki = null; st.kiFaktor = 0; st.gesichter = null;
+    img.src = '';
     st.geladen = true;
     st.entsaettigt = entsaettigtPruefen(c);
     st.name = (datei.name || 'bild').replace(/\.[^.]+$/, '') || 'bild';
@@ -248,13 +270,17 @@ async function bildLaden(datei) {
     $('leer').hidden = true;
     bedienbar();
     basisNeu(true);
+    log(`Foto bereit: ${w}×${h} px${st.entsaettigt ? ', S/W/Sepia' : ''}, Vorschlag ${st.faktor}×`);
     status(`${w}×${h} px${hinweis}${st.entsaettigt ? ' · Schwarzweiß/Sepia erkannt' : ''} – jetzt „Bild verbessern“ tippen.`);
   } catch (err) {
+    log('Foto-Fehler: ' + (err.message || err));
     const heic = /\.(heic|heif)$/i.test(datei.name) && !IOS;
     status(heic ? 'HEIC-Fotos kann nur Safari öffnen – bitte am PC als JPEG exportieren oder Safari nutzen.'
       : 'Dieses Bild kann nicht geöffnet werden: ' + (err.message || err), true);
+    if (st.geladen) basisNeu(true);   // vorheriges Foto wieder anzeigen
   } finally {
     URL.revokeObjectURL(url);
+    phase('');
   }
 }
 
@@ -350,14 +376,19 @@ async function sitzung(key, fortschritt = () => {}, nurCpu = key === 'erkennung'
   const fix = MODELLE[key].kachel ? { freeDimensionOverrides: { h: T, w: T } } : {};
   if (SPAR >= 2 && MODELLE[key].kachel) nurCpu = true;   // Sparstufe 2: Hochskalieren auf der CPU
   let s = null, gpu = false;
+  const t0 = performance.now();
   if (!nurCpu && st.gpu !== false && navigator.gpu) {
     try {   // ORT kopiert die Bytes selbst – keine eigene Kopie nötig
       s = await ort.InferenceSession.create(bytes, { ...optGpu, ...fix, executionProviders: [GPU_EP] });
       gpu = true;
-    } catch (e) { console.warn('WebGPU nicht nutzbar, nehme CPU:', e); }
+    } catch (e) {
+      console.warn('WebGPU nicht nutzbar, nehme CPU:', e);
+      log(`Grafikchip-Sitzung ${key} fehlgeschlagen: ${String(e.message || e).slice(0, 140)}`);
+    }
   }
   if (!s) s = await ort.InferenceSession.create(bytes, { ...entpacken, ...fix, executionProviders: ['wasm'] });
   bytes = null;
+  log(`Modell ${key} geladen: ${gpu ? 'Grafikchip' : 'CPU'}, ${Math.round(performance.now() - t0)} ms`);
   if (MODELLE[key].kachel) { st.gpu = gpu; geraetAnzeigen(gpu); }
   return (sitzungen[key] = { s, geraet: gpu ? 'Grafikchip' : 'CPU' });
 }
@@ -534,7 +565,7 @@ async function kiStarten() {
   if (IOS && st.laufGemacht) {   // weiterer Durchlauf: erst Speicher frisch machen, dann geht es automatisch weiter
     status('Speicher wird frisch gemacht – gleich geht es automatisch weiter …');
     const blob = await new Promise(r => st.quelle.toBlob(r, 'image/png'));
-    if (blob && await frischNeuladen(blob, st.name + '.png', true)) return;
+    if (blob && await frischNeuladen(blob, st.name + '.png')) return;
   }
   const w = st.quelle.width, h = st.quelle.height, F = st.faktor;
   let n = 1;
@@ -552,6 +583,7 @@ async function kiStarten() {
   const mitGesichtern = $('cb-gesichter').checked && st.modell !== 'grafik';
 
   st.laeuft = true; st.abbruch = false; st.laufGemacht = true; bedienbar();
+  log(`Start: ${st.modell}, ${F}× (KI ${zielF}×, ${n} Durchg.), Gesichter ${mitGesichtern ? 'an' : 'aus'}, Kachel ${T}, ${kacheln} Kacheln, Foto ${w}×${h}`);
   $('lauf').classList.add('an');
   const balken = $('fortschritt');
   const laden = name => (a, b) => { balken.max = b; balken.value = a; status(`Lade ${name} (einmalig): ${mp(a)} von ${mp(b)} MB …`); };
@@ -569,10 +601,12 @@ async function kiStarten() {
       phase('gesicht-laden');
       status('Suche Gesichter …');
       const gefunden = await gesichterFinden(st.quelle, await sitzung('erkennung'));
+      log(`Gesichtserkennung: ${gefunden.length} gefunden`);
       if (IOS || SPAR) await sitzungFreigeben('erkennung');   // ca. 100 MB sofort wieder frei
       if (gefunden.length) {
         let gfp = await sitzung('gesicht', laden('Gesichts-KI'));
         phase('gesicht');
+        log(`Gesichts-KI bereit (${gfp.geraet})`);
         balken.max = gefunden.length; balken.value = 0;
         const liste = [];
         for (let i = 0; i < gefunden.length; i++) {
@@ -588,6 +622,7 @@ async function kiStarten() {
             liste.push(await gesichtRestaurieren(st.quelle, gefunden[i], gfp));
           }
           balken.value = i + 1;
+          log(`Gesicht ${i + 1} von ${gefunden.length} fertig`);
           await pause();
         }
         st.gesichter = liste; anzahl = liste.length;
@@ -599,14 +634,17 @@ async function kiStarten() {
     phase('sr-laden');
     const sitz = await sitzung(st.modell, laden('KI-Modell'));
     phase('sr');
+    log(`KI-Modell bereit (${sitz.geraet})`);
     balken.max = kacheln; balken.value = 0;
-    let fertig = 0; const tk = performance.now();
+    let fertig = 0, gemeldet = 0; const tk = performance.now();
     let bild = st.quelle;
     for (let i = 0; i < n; i++) {
       const [zw, zh] = i === n - 1 ? [w * zielF, h * zielF] : eingaben[i + 1];
       const vorher = bild;
       bild = await durchgang(bild, zw, zh, sitz, () => {
         fertig++; balken.value = fertig;
+        const proz = Math.floor(fertig / kacheln * 4) * 25;
+        if (proz > gemeldet) { gemeldet = proz; log(`Hochskalieren ${proz} %`); }
         const rest = (performance.now() - tk) / fertig * (kacheln - fertig) / 1000;
         status(`${n > 1 ? `Durchgang ${i + 1}/${n} · ` : ''}Hochskalieren ${Math.round(fertig / kacheln * 100)} % · noch ca. ${Math.ceil(rest)} s – Bildschirm anlassen`);
       });
@@ -617,11 +655,14 @@ async function kiStarten() {
     // iPhone/iPad: KI-Speicher (Grafikchip) sofort freigeben, bevor das große Ergebnisbild aufgebaut wird
     if (IOS || SPAR) await sitzungenFreigeben();
     phase('anzeige');
+    log(`Ergebnis wird angezeigt (${w * st.faktor}×${h * st.faktor} px)`);
     basisNeu();
     const sek = ((performance.now() - t0) / 1000).toFixed(1);
+    log(`Fertig in ${sek} s`);
     const gText = mitGesichtern ? (anzahl ? ` · ${anzahl} ${anzahl === 1 ? 'Gesicht' : 'Gesichter'} restauriert` : ' · keine Gesichter gefunden') : '';
     status(`Fertig in ${sek} s${gText}. Griff ziehen zum Vergleichen, hineinzoomen für Details.`);
   } catch (e) {
+    log(e instanceof Abbruch ? 'Abgebrochen' : 'Fehler: ' + (e.message || e));
     if (e instanceof Abbruch) status('Abgebrochen.');
     else { console.error(e); status('Fehler: ' + (e.message || e) + ' – Tipp: kleinere Vergrößerung oder Modell „Schnell“.', true); }
     if (IOS || SPAR) await sitzungenFreigeben();
@@ -941,12 +982,24 @@ $('b-download').onclick = () => {
 // ---------- Start ----------
 bedienbar();
 (async () => {
-  let gpu = false;
-  try { gpu = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch { /* nein */ }
+  let gpu = false, a = null;
+  try { a = navigator.gpu && await navigator.gpu.requestAdapter(); gpu = !!a; } catch { /* nein */ }
   if (!gpu || SPAR >= 2) st.gpu = false;
   geraetAnzeigen(gpu && SPAR < 2);
+  const mb = v => Math.round(v / 2 ** 20);
+  const os = ((navigator.userAgent.match(/OS (\d+[_\d]*) like/) || [])[1] || '').replace(/_/g, '.');
+  log(`Start v${APP_VERSION} · ${IOS ? 'iOS ' + os : 'PC/Mac'} · Kachel ${T} · Sparstufe ${SPAR} · WebGPU ${gpu
+    ? `ja (f16 ${a.features.has('shader-f16') ? 'ja' : 'nein'}, Puffer max ${mb(a.limits.maxBufferSize)} MB, Bindung max ${mb(a.limits.maxStorageBufferBindingSize)} MB)`
+    : 'nein'}`);
 })();
 if (absturzHinweis) status(absturzHinweis, true);
+// Diagnose: nach einem Absturz automatisch zeigen, sonst über den Link in der Fußzeile
+function diagnoseZeigen(offen) {
+  $('diagnose-text').textContent = logZeilen().slice(-16).join('\n') || '(noch keine Einträge)';
+  $('diagnose').hidden = false; $('diagnose').open = offen;
+}
+if (ABSTURZ) { diagnoseZeigen(true); setTimeout(() => $('status').scrollIntoView({ block: 'start' }), 300); }
+$('l-diagnose').onclick = e => { e.preventDefault(); diagnoseZeigen(true); $('diagnose').scrollIntoView({ behavior: 'smooth' }); };
 if (SPAR || lsGet('gesicht_cpu', '0') === '1' || lsGet('gesicht_abstuerze', '0') !== '0') $('b-spar').hidden = false;
 $('b-spar').onclick = () => {
   for (const k of ['sparstufe', 'gesicht_cpu', 'gesicht_abstuerze']) lsSet(k, '0');

@@ -108,6 +108,10 @@
   #teilen { display: none; margin-top: 10px; }
   #teilen.an { display: flex; }
   #gesicht-optionen { padding-left: 30px; }
+  #diagnose { margin-top: 10px; font-size: 13px; }
+  #diagnose summary { cursor: pointer; color: var(--warn); font-weight: 600; }
+  #diagnose pre { white-space: pre-wrap; word-break: break-word; font-size: 11px; line-height: 1.35;
+    background: var(--seg); padding: 8px; border-radius: 8px; margin: 6px 0 0; }
   footer { font-size: 12px; color: var(--muted); text-align: center; padding: 4px 0 8px; }
   footer a { color: inherit; }
 
@@ -181,6 +185,10 @@
       </div>
       <p id="status"></p>
       <button class="btn" id="b-spar" hidden>Sparmodus zurücksetzen</button>
+      <details id="diagnose" hidden>
+        <summary>Diagnose (bitte als Screenshot schicken)</summary>
+        <pre id="diagnose-text"></pre>
+      </details>
     </section>
 
     <section>
@@ -223,7 +231,7 @@
         <button class="btn" id="b-download">Herunterladen</button>
       </div>
     </section>
-    <footer>Bildschärfer Web v2.3 · KI: Real-ESRGAN, GFPGAN · <a href="https://github.com/mkp4dmh8vz-bot/Bildsch-rfer-/blob/main/LIZENZEN.md" target="_blank" rel="noopener">Lizenzen</a></footer>
+    <footer>Bildschärfer Web v2.4 · KI: Real-ESRGAN, GFPGAN · <a href="https://github.com/mkp4dmh8vz-bot/Bildsch-rfer-/blob/main/LIZENZEN.md" target="_blank" rel="noopener">Lizenzen</a> · <a href="#" id="l-diagnose">Diagnose</a></footer>
   </div>
 </main>
 <script type="module" src="app.js"></script>
